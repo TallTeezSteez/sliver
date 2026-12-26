@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.5: wood panels wait behind an open game, so nobody sees the desktop when it closes.
 // 2.4: the cue card, and the windows come back the moment a game closes.
 // 2.3: County Line's own launcher isn't the game. The app you were typing in can't jump back in front right after a layout switch.
 // 2.2: launchers and crash windows don't count as games, and the log says which window made the layout switch.
@@ -24,7 +25,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.4.0.0")]
+[assembly: AssemblyVersion("2.5.0.0")]
 
 internal static class Program
 {
@@ -675,6 +676,12 @@ internal class Stack
 	public void Raise()
 	{
 		if (Now == null || Now.Front == null || !Now.Front.IsOpen) return;
+		if (Curtain.Covering && Mon != null && Mon.Primary)
+		{
+			Native.Focus(Now.Front.Hwnd);   // the other way would show it in front of the panels for a frame
+			Arrange();
+			return;
+		}
 		Native.SetWindowPos(Now.Front.Hwnd, new IntPtr(-1), 0, 0, 0, 0, 19u);
 		Native.SetWindowPos(Now.Front.Hwnd, new IntPtr(-2), 0, 0, 0, 0, 19u);
 		Arrange();
@@ -935,6 +942,8 @@ internal class Manager : ApplicationContext
 
 	private CueCard card;
 
+	private readonly Curtain curtain = new Curtain();
+
 	private string borrowed;   // the layout that's on because a game is open
 
 	private int sure;
@@ -949,6 +958,7 @@ internal class Manager : ApplicationContext
 	{
 		borrowed = null;
 		sure = 0;
+		curtain.Away();
 		known = new HashSet<IntPtr>(Games());
 		UseLayout();
 	}
@@ -979,14 +989,17 @@ internal class Manager : ApplicationContext
 			if (!File.Exists(Settings.FileOf(cfg.WithGame))) return;
 			borrowed = cfg.WithGame;
 			Settings.Log("Game opened, " + borrowed + " layout: " + string.Join("; ", games.Where(h => !known.Contains(h)).Select(h => Native.PathOf(h) + " " + Native.RectOf(h)).ToArray()));
+			curtain.Behind();
 			UseLayout();
 			return;
 		}
 		borrowed = null;
 		Settings.Log("Game closed, back to the " + Settings.Current() + " layout");
+		curtain.Cover();   // the windows get set up behind it
 		UseLayout();
 		Stack first = cfg.Stacks.FirstOrDefault(x => x.Now != null && x.Now.Front != null);
 		if (first != null) Native.Focus(first.Now.Front.Hwnd);   // ready to type the next prompt
+		curtain.Open();
 	}
 
 	// Done with an app you peeked at during a game: its zone goes back to the first tab.
@@ -1429,6 +1442,7 @@ internal class Manager : ApplicationContext
 	private void TogglePause()
 	{
 		paused = !paused;
+		curtain.Away();
 		gameChecked = IntPtr.Zero;
 		foreach (Stack stack in cfg.Stacks)
 		{
@@ -1451,6 +1465,7 @@ internal class Manager : ApplicationContext
 		SetHotkeys(false);
 		Native.UnhookWinEvent(hook);
 		card.Dispose();
+		curtain.Dispose();
 		SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
 		foreach (Stack stack in cfg.Stacks)
 		{
@@ -1834,6 +1849,154 @@ internal class Strip : Form
 		g.TranslateTransform(x, y);
 		g.FillPath(b, letters);
 		g.Restore(gstate);
+	}
+}
+
+// The wood panels from the OBS transition, on the main monitor itself. They sit behind a game while it's open.
+// When it closes they're what's left on screen: the windows go back behind them, then they slide apart.
+internal class Curtain : Form
+{
+	private const int Hold = 450, Slide = 330;   // ms
+
+	public static bool Covering;   // closed, in front of everything on the main monitor
+
+	private Bitmap sign, plain;
+
+	private bool opening;
+
+	private int gap;   // how far each side has moved
+
+	private DateTime from;
+
+	private readonly Timer step = new Timer { Interval = 10 };
+
+	protected override bool ShowWithoutActivation { get { return true; } }
+
+	protected override CreateParams CreateParams
+	{
+		get
+		{
+			CreateParams p = base.CreateParams;
+			p.ExStyle |= 0x8000000 | 0x80 | 0x20;   // never takes the focus, not in Alt+Tab, clicks go through
+			return p;
+		}
+	}
+
+	public Curtain()
+	{
+		Text = "Sliver panels";
+		FormBorderStyle = FormBorderStyle.None;
+		StartPosition = FormStartPosition.Manual;
+		AutoScaleMode = AutoScaleMode.None;
+		ShowInTaskbar = false;
+		SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Opaque, true);
+		step.Tick += delegate { Step(); };
+	}
+
+	private static Bitmap Load(string name, Size to)
+	{
+		Bitmap b = new Bitmap(to.Width, to.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+		using (Image i = Image.FromFile(Path.Combine(Settings.Dir, name)))
+		using (Graphics g = Graphics.FromImage(b))
+		{
+			g.InterpolationMode = InterpolationMode.NearestNeighbor;
+			g.PixelOffsetMode = PixelOffsetMode.Half;
+			g.DrawImage(i, new Rectangle(Point.Empty, to));
+		}
+		return b;
+	}
+
+	private bool Ready()
+	{
+		Mon m = Mon.All().FirstOrDefault(x => x.Primary);
+		if (m == null) return false;
+		try
+		{
+			if (sign == null || sign.Size != m.Bounds.Size)
+			{
+				Drop();
+				sign = Load("Panels sign.png", m.Bounds.Size);
+				plain = Load("Panels.png", m.Bounds.Size);
+			}
+		}
+		catch (Exception e) { Drop(); Settings.Log("No panels: " + e.Message); return false; }   // the layouts work without them
+		step.Stop();
+		opening = Covering = false;
+		gap = 0;
+		Region = null;
+		Bounds = m.Bounds;
+		return true;
+	}
+
+	private void Drop()
+	{
+		if (sign != null) sign.Dispose();
+		if (plain != null) plain.Dispose();
+		sign = plain = null;
+	}
+
+	private void Put(int where)
+	{
+		if (!Visible) Show();
+		Native.SetWindowPos(Handle, new IntPtr(where), 0, 0, 0, 0, 19u);
+		Refresh();
+	}
+
+	public void Behind() { if (Ready()) Put(1); }
+
+	public void Cover() { if (Ready()) { Put(-1); Covering = true; } }
+
+	public void Open()
+	{
+		if (!Visible) return;
+		from = DateTime.UtcNow.AddMilliseconds(Hold);
+		step.Start();
+	}
+
+	public void Away()
+	{
+		step.Stop();
+		Covering = false;
+		if (Visible) Hide();
+	}
+
+	private void Step()
+	{
+		double t = (DateTime.UtcNow - from).TotalMilliseconds / Slide;
+		if (t < -0.3) return;
+		if (!opening) { opening = true; Covering = false; Refresh(); }
+		if (t < 0) return;
+		if (t >= 1) { Away(); return; }
+		int half = Width / 2;
+		gap = (int)(half * t * t);
+		using (GraphicsPath p = new GraphicsPath())
+		{
+			p.AddRectangle(new Rectangle(0, 0, half - gap, Height));
+			p.AddRectangle(new Rectangle(half + gap, 0, half - gap, Height));
+			Region = new Region(p);
+		}
+		Refresh();
+	}
+
+	protected override void OnPaint(PaintEventArgs e)
+	{
+		Bitmap b = opening ? plain : sign;
+		if (b == null) return;
+		Graphics g = e.Graphics;
+		g.CompositingMode = CompositingMode.SourceCopy;
+		int half = Width / 2;
+		if (gap == 0) { g.DrawImageUnscaled(b, 0, 0); return; }
+		g.SetClip(new Rectangle(0, 0, half - gap, Height));
+		g.DrawImageUnscaled(b, -gap, 0);
+		g.SetClip(new Rectangle(half + gap, 0, half - gap, Height));
+		g.DrawImageUnscaled(b, gap, 0);
+	}
+
+	protected override void Dispose(bool all)
+	{
+		step.Dispose();
+		Drop();
+		base.Dispose(all);
 	}
 }
 
