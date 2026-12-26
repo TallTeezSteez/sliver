@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.1: a layout can hand over to another one while a game is open on the main monitor, and take over again when it closes.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -20,7 +21,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
 
 internal static class Program
 {
@@ -155,6 +156,8 @@ internal class Settings
 	public static readonly string Base = Path.Combine(Dir, "Sliver.ini");
 
 	public static readonly string LayoutDir = Path.Combine(Dir, "Layouts");
+
+	public string WithGame = string.Empty;   // the layout to use while a game is open on the main monitor
 
 	public string Layout = string.Empty;   // empty = plain Sliver.ini
 
@@ -312,6 +315,10 @@ internal class Settings
 			{
 				stack.Right = (text4.ToLowerInvariant() == "right");
 			}
+			else if (text5 == "when a game opens")
+			{
+				settings2.WithGame = text4;
+			}
 			else if (text5 == "use taskbar space")
 			{
 				settings2.UseTaskbar = (text4.ToLowerInvariant() == "yes");
@@ -371,6 +378,12 @@ internal class Settings
 		stringBuilder.AppendLine("; Sliver settings. Easiest to change from the Settings window: click the tray icon.");
 		stringBuilder.AppendLine("; Each [monitor] is followed by its [workspace] groups. zone = left top width height, in percent of the monitor. Each app is:");
 		stringBuilder.AppendLine("; app: Name = program name(s) | hotkey | tab color | off (only if it's switched off)");
+		if (WithGame != string.Empty)
+		{
+			stringBuilder.AppendLine();
+			stringBuilder.AppendLine("[layout]");
+			stringBuilder.AppendLine("when a game opens = " + WithGame);
+		}
 		foreach (Stack stack in Stacks)
 		{
 			stringBuilder.AppendLine();
@@ -816,7 +829,7 @@ internal class Manager : ApplicationContext
 
 	public Manager()
 	{
-		keys = new HotkeyWindow(OpenSettings, UseLayout);
+		keys = new HotkeyWindow(OpenSettings, Pressed, Home);
 		tray.Icon = MakeIcon();
 		tray.Text = "Sliver";
 		tray.ContextMenuStrip = new ContextMenuStrip();
@@ -889,7 +902,7 @@ internal class Manager : ApplicationContext
 				stack.Dispose();
 			}
 		}
-		cfg = Settings.Load(Settings.Current());
+		cfg = Settings.Load(Showing());
 		Mon.UseTaskbar = cfg.UseTaskbar;
 		cfg.AssignScreens();
 		apps = cfg.Apps.Where((AppDef a) => a.On).ToList();
@@ -916,7 +929,69 @@ internal class Manager : ApplicationContext
 		}
 	}
 
+	private string borrowed;   // the layout that's on because a game is open
+
+	private int sure;
+
+	private HashSet<IntPtr> known = new HashSet<IntPtr>();   // games that were already open when a layout key was pressed
+
+	private string Showing() { return borrowed ?? Settings.Current(); }
+
 	// The layout keys write current.txt, then send a message that ends up here.
+	// A game that's already open doesn't change what you just asked for. The next one that opens does.
+	private void Pressed()
+	{
+		borrowed = null;
+		sure = 0;
+		known = new HashSet<IntPtr>(Games());
+		UseLayout();
+	}
+
+	private List<IntPtr> Games()
+	{
+		var list = new List<IntPtr>();
+		Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+		{
+			if (Native.IsGame(h)) list.Add(h);
+			return true;
+		}, IntPtr.Zero);
+		return list;
+	}
+
+	// Prompt, launch, test, close, prompt: the windows make room for the game and come back by themselves.
+	private void WatchGame()
+	{
+		if (paused || (borrowed == null && cfg.WithGame == string.Empty)) return;
+		List<IntPtr> games = Games();
+		known.IntersectWith(games);
+		bool open = games.Any(h => !known.Contains(h));
+		if (open == (borrowed != null)) { sure = 0; return; }
+		if (++sure < 3) return;   // a second or so, so a splash screen doesn't set it off
+		sure = 0;
+		if (open)
+		{
+			if (!File.Exists(Settings.FileOf(cfg.WithGame))) return;
+			borrowed = cfg.WithGame;
+			UseLayout();
+			return;
+		}
+		borrowed = null;
+		UseLayout();
+		Stack first = cfg.Stacks.FirstOrDefault(x => x.Now != null && x.Now.Front != null);
+		if (first != null) Native.Focus(first.Now.Front.Hwnd);   // ready to type the next prompt
+	}
+
+	// Done with an app you peeked at during a game: its zone goes back to the first tab.
+	private void Home()
+	{
+		Scan();
+		AppDef a = apps.FirstOrDefault(x => x.Hwnd != IntPtr.Zero && x.Hwnd == Native.GetForegroundWindow());
+		if (a == null) return;
+		a.Stack.Begin();
+		a.Stack.Arrange();
+		a.Stack.Raise();
+	}
+
 	private void UseLayout()
 	{
 		if (paused) TogglePause();
@@ -935,6 +1010,7 @@ internal class Manager : ApplicationContext
 
 	private void Tick()
 	{
+		if (cfg != null) WatchGame();
 		UpdateGameState();
 		if (!paused && !gameUp && !mouseUp.Enabled)
 		{
@@ -1791,10 +1867,11 @@ internal class HotkeyWindow : NativeWindow
 		}
 	};
 
-	private readonly Action useLayout;
+	private readonly Action useLayout, home;
 
-	public HotkeyWindow(Action openSettings, Action useLayout)
+	public HotkeyWindow(Action openSettings, Action useLayout, Action home)
 	{
+		this.home = home;
 		this.openSettings = openSettings;
 		this.useLayout = useLayout;
 		CreateHandle(new CreateParams());
@@ -1878,6 +1955,10 @@ internal class HotkeyWindow : NativeWindow
 		else if (m.Msg == Native.OpenSettingsMessage)
 		{
 			openSettings();
+		}
+		else if (m.Msg == Native.HomeMessage)
+		{
+			home();
 		}
 		else if (m.Msg == Native.LayoutMessage)
 		{
@@ -3819,6 +3900,57 @@ internal static class Native
 	public static readonly int OpenSettingsMessage = RegisterWindowMessage("Sliver.OpenSettings");
 
 	public static readonly int LayoutMessage = RegisterWindowMessage("Sliver.UseLayout");
+
+	public static readonly int HomeMessage = RegisterWindowMessage("Sliver.Home");
+
+	[DllImport("kernel32")]
+	private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+	[DllImport("kernel32")]
+	private static extern bool CloseHandle(IntPtr h);
+
+	[DllImport("kernel32", CharSet = CharSet.Unicode)]
+	private static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder s, ref int size);
+
+	private static string PathOf(IntPtr h)
+	{
+		IntPtr p = OpenProcess(0x1000u, false, PidOf(h));
+		if (p == IntPtr.Zero) return string.Empty;
+		try
+		{
+			StringBuilder s = new StringBuilder(1024);
+			int size = s.Capacity;
+			return QueryFullProcessImageName(p, 0, s, ref size) ? s.ToString().ToLowerInvariant() : string.Empty;
+		}
+		finally { CloseHandle(p); }
+	}
+
+	// Same list as in Layouts.cs
+	private static readonly string[] GameDirs = { "\\steamapps\\common\\", "\\epic games\\", "\\battlestate games\\", "\\call of duty", "\\riot games\\", "\\xboxgames\\", "\\delta force", "\\ea games\\", "\\gog games\\", "\\county line", "\\county-line", "\\countyline", "\\bellwake" };
+
+	// Test builds can run from any folder, so also go by the kind of window the game engines make
+	private static readonly string[] Engines = { "UnityWndClass", "UnrealWindow", "SDL_app", "GLFW30" };
+
+	private static readonly string[] NotGames = { "crosshairx", "unrealeditor", "ue4editor", "unity", "blender", "epicgameslauncher", "steamwebhelper", "steam", "wallpaper32", "wallpaper64", "git", "node", "code", "cmd", "powershell", "windowsterminal", "conhost" };
+
+	public static bool IsGame(IntPtr h)
+	{
+		RECT r;
+		if (!IsWindowVisible(h) || IsIconic(h) || GetWindow(h, 4u) != IntPtr.Zero || !GetWindowRect(h, out r) || r.Rect.Width < 640 || r.Rect.Height < 360) return false;
+		int v;
+		if ((GetWindowLong(h, -20) & 0x80) != 0 || (DwmGetWindowAttribute(h, 14, out v, 4) == 0 && v != 0) || !Mon.Of(r.Rect).Primary) return false;
+		string path = PathOf(h), exe = Path.GetFileNameWithoutExtension(path);
+		if (path == string.Empty || NotGames.Contains(exe)) return false;
+		return GameDirs.Any(path.Contains) || Engines.Contains(ClassOf(h));
+	}
+
+	// Windows only lets a program take the focus right after some input, so send an empty key press first.
+	public static void Focus(IntPtr h)
+	{
+		keybd_event(232, 0, 0u, UIntPtr.Zero);
+		keybd_event(232, 0, 2u, UIntPtr.Zero);
+		SetForegroundWindow(h);
+	}
 
 	[DllImport("user32")]
 	public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
