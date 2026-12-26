@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.7: the Stream Deck app keys come through here, and the app they bring up gets a short colored outline.
 // 2.6: Alt+1, 2, 3... follow the tabs you can see, counting up from the bottom of each strip. Any other shortcut stays as set.
 // 2.5: wood panels wait behind an open game, so nobody sees the desktop when it closes.
 // 2.4: the cue card, and the windows come back the moment a game closes.
@@ -26,7 +27,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.6.1.0")]
+[assembly: AssemblyVersion("2.7.0.0")]
 
 internal static class Program
 {
@@ -845,7 +846,7 @@ internal class Manager : ApplicationContext
 
 	public Manager()
 	{
-		keys = new HotkeyWindow(OpenSettings, Pressed, Home, delegate { card.Toggle(); });
+		keys = new HotkeyWindow(OpenSettings, Pressed, Home, delegate { card.Toggle(); }, ShowApp);
 		card = new CueCard(delegate { return Showing(); });
 		tray.Icon = MakeIcon();
 		tray.Text = "Sliver";
@@ -947,6 +948,8 @@ internal class Manager : ApplicationContext
 	}
 
 	private CueCard card;
+
+	private readonly Glow glow = new Glow();
 
 	private readonly Curtain curtain = new Curtain();
 
@@ -1175,6 +1178,23 @@ internal class Manager : ApplicationContext
 		{
 			Activate(w.Front);
 		}
+	}
+
+	// Same order as Apps in Layouts.cs
+	private static readonly string[] Keys_ = { "t3 code", "chatgpt", "claude", "brave", "discord", "obs64" };
+
+	// A Stream Deck app key. It always shows something: if the app is already in front, the outline says so.
+	private void ShowApp(int n)
+	{
+		if (n < 0 || n >= Keys_.Length) return;
+		Scan();
+		AppDef a = Settings.Owner(apps, Keys_[n]);
+		if (a == null || a.Hwnd == IntPtr.Zero) return;   // the key itself opens apps that are closed
+		quiet = DateTime.MinValue;                         // this is you picking a tab, also right after a layout key
+		Activate(a);
+		if (Native.GetForegroundWindow() != a.Hwnd) Native.Focus(a.Hwnd);
+		a.Stack.Raise();
+		glow.Around(Native.RectOf(a.Hwnd), a.Color);
 	}
 
 	private void Activate(AppDef app)
@@ -1501,6 +1521,7 @@ internal class Manager : ApplicationContext
 		SetHotkeys(false);
 		Native.UnhookWinEvent(hook);
 		card.Dispose();
+		glow.Dispose();
 		curtain.Dispose();
 		SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
 		foreach (Stack stack in cfg.Stacks)
@@ -2040,6 +2061,65 @@ internal class Curtain : Form
 	}
 }
 
+// A short outline around a window. Clicks go through it, and streams and recordings don't see it.
+internal class Glow : Form
+{
+	private const int Thick = 6, Time = 700;
+
+	private readonly Timer fade = new Timer { Interval = 30 };
+
+	private DateTime from;
+
+	protected override bool ShowWithoutActivation { get { return true; } }
+
+	protected override CreateParams CreateParams
+	{
+		get
+		{
+			CreateParams p = base.CreateParams;
+			p.ExStyle |= 0x8000000 | 0x80 | 0x20 | 0x80000 | 8;
+			return p;
+		}
+	}
+
+	public Glow()
+	{
+		Text = "Sliver outline";
+		FormBorderStyle = FormBorderStyle.None;
+		StartPosition = FormStartPosition.Manual;
+		AutoScaleMode = AutoScaleMode.None;
+		ShowInTaskbar = false;
+		fade.Tick += delegate
+		{
+			double t = (DateTime.UtcNow - from).TotalMilliseconds / Time;
+			if (t >= 1) { fade.Stop(); Hide(); return; }
+			Opacity = t < 0.4 ? 1 : 1 - (t - 0.4) / 0.6;
+		};
+	}
+
+	public void Around(Rectangle r, Color c)
+	{
+		fade.Stop();
+		BackColor = c;
+		Opacity = 1;
+		Bounds = r;
+		using (GraphicsPath p = new GraphicsPath())
+		{
+			p.AddRectangle(new Rectangle(0, 0, r.Width, r.Height));
+			p.AddRectangle(new Rectangle(Thick, Thick, r.Width - 2 * Thick, r.Height - 2 * Thick));
+			Region = new Region(p);
+		}
+		if (!Visible) Show();
+		Bounds = r;
+		Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 19u);
+		Native.SetWindowDisplayAffinity(Handle, 0x11u);
+		from = DateTime.UtcNow;
+		fade.Start();
+	}
+
+	protected override void Dispose(bool all) { fade.Dispose(); base.Dispose(all); }
+}
+
 // Lines to say when your mind goes blank on stream. Shows by itself while you're live, and screen capture can't see it.
 internal class CueCard : Form
 {
@@ -2302,8 +2382,11 @@ internal class HotkeyWindow : NativeWindow
 
 	private readonly Action useLayout, home, cue;
 
-	public HotkeyWindow(Action openSettings, Action useLayout, Action home, Action cue)
+	private readonly Action<int> show;
+
+	public HotkeyWindow(Action openSettings, Action useLayout, Action home, Action cue, Action<int> show)
 	{
+		this.show = show;
 		this.cue = cue;
 		this.home = home;
 		this.openSettings = openSettings;
@@ -2389,6 +2472,10 @@ internal class HotkeyWindow : NativeWindow
 		else if (m.Msg == Native.OpenSettingsMessage)
 		{
 			openSettings();
+		}
+		else if (m.Msg == Native.ShowMessage)
+		{
+			show(m.WParam.ToInt32());
 		}
 		else if (m.Msg == Native.CueMessage)
 		{
@@ -4338,6 +4425,8 @@ internal static class Native
 	public static readonly int OpenSettingsMessage = RegisterWindowMessage("Sliver.OpenSettings");
 
 	public static readonly int LayoutMessage = RegisterWindowMessage("Sliver.UseLayout");
+
+	public static readonly int ShowMessage = RegisterWindowMessage("Sliver.ShowApp");
 
 	public static readonly int CueMessage = RegisterWindowMessage("Sliver.CueCard");
 
