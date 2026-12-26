@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.4: the cue card, and the windows come back the moment a game closes.
 // 2.3: County Line's own launcher isn't the game. The app you were typing in can't jump back in front right after a layout switch.
 // 2.2: launchers and crash windows don't count as games, and the log says which window made the layout switch.
 // 2.1: a layout can hand over to another one while a game is open on the main monitor, and take over again when it closes.
@@ -23,7 +24,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyVersion("2.4.0.0")]
 
 internal static class Program
 {
@@ -831,7 +832,8 @@ internal class Manager : ApplicationContext
 
 	public Manager()
 	{
-		keys = new HotkeyWindow(OpenSettings, Pressed, Home);
+		keys = new HotkeyWindow(OpenSettings, Pressed, Home, delegate { card.Toggle(); });
+		card = new CueCard(delegate { return Showing(); });
 		tray.Icon = MakeIcon();
 		tray.Text = "Sliver";
 		tray.ContextMenuStrip = new ContextMenuStrip();
@@ -931,6 +933,8 @@ internal class Manager : ApplicationContext
 		}
 	}
 
+	private CueCard card;
+
 	private string borrowed;   // the layout that's on because a game is open
 
 	private int sure;
@@ -968,7 +972,7 @@ internal class Manager : ApplicationContext
 		known.IntersectWith(games);
 		bool open = games.Any(h => !known.Contains(h));
 		if (open == (borrowed != null)) { sure = 0; return; }
-		if (++sure < 3) return;   // a second or so, so a splash screen doesn't set it off
+		if (open && ++sure < 3) return;   // a second or so, so a splash screen doesn't set it off. Closing counts right away
 		sure = 0;
 		if (open)
 		{
@@ -1061,6 +1065,7 @@ internal class Manager : ApplicationContext
 
 	private void ForegroundChanged()
 	{
+		if (borrowed != null) WatchGame();   // the focus moves the moment a game closes, so there's no need to wait for the next look
 		UpdateGameState();
 		if (paused || gameUp)
 		{
@@ -1445,6 +1450,7 @@ internal class Manager : ApplicationContext
 		mouseUp.Stop();
 		SetHotkeys(false);
 		Native.UnhookWinEvent(hook);
+		card.Dispose();
 		SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
 		foreach (Stack stack in cfg.Stacks)
 		{
@@ -1831,6 +1837,200 @@ internal class Strip : Form
 	}
 }
 
+// Lines to say when your mind goes blank on stream. Shows by itself while you're live, and screen capture can't see it.
+internal class CueCard : Form
+{
+	private static readonly string Lines = Path.Combine(Settings.Dir, "Cue Card.txt"), Spot = Path.Combine(Settings.Dir, "Cue Card spot.txt");
+
+	private static readonly string LiveFile = Path.Combine(Environment.GetEnvironmentVariable("OBSDIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "obs-studio\\basic\\stream-tools"), "obs-state.txt");
+
+	private const int Show_ = 4;   // lines at a time
+
+	private readonly Func<string> layout;
+
+	private readonly Timer look = new Timer { Interval = 1000 }, turn = new Timer { Interval = 180000 };
+
+	private bool live;
+
+	private int page;
+
+	private string shownFor;
+
+	private List<string> now = new List<string>();
+
+	private Point grab;
+
+	private bool moved;
+
+	protected override bool ShowWithoutActivation { get { return true; } }
+
+	protected override CreateParams CreateParams
+	{
+		get
+		{
+			CreateParams p = base.CreateParams;
+			p.ExStyle |= 0x8000000 | 0x80 | 8;   // never takes the focus, not in Alt+Tab, stays on top
+			return p;
+		}
+	}
+
+	public CueCard(Func<string> layout)
+	{
+		this.layout = layout;
+		Text = "Sliver cue card";
+		FormBorderStyle = FormBorderStyle.None;
+		StartPosition = FormStartPosition.Manual;
+		AutoScaleMode = AutoScaleMode.None;
+		ShowInTaskbar = false;
+		SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+		ContextMenuStrip = new ContextMenuStrip();
+		ContextMenuStrip.Items.Add("Next lines", null, delegate { Turn(); });
+		ContextMenuStrip.Items.Add("Edit the lines", null, delegate { try { Process.Start("notepad.exe", "\"" + Lines + "\""); } catch (Exception e) { Settings.Log(e.ToString()); } });
+		ContextMenuStrip.Items.Add("Hide", null, delegate { Hide(); });
+		look.Tick += delegate { Look(); };
+		turn.Tick += delegate { Turn(); };
+		live = Live();   // only going live from here on brings it up
+		look.Start();
+	}
+
+	private static bool Live()
+	{
+		try { return File.ReadAllText(LiveFile).Trim() == "live"; } catch (Exception) { return false; }
+	}
+
+	private void Look()
+	{
+		bool l = Live();
+		if (l != live)
+		{
+			live = l;
+			if (l) Open(); else Hide();
+		}
+		if (Visible && Part() != shownFor) { page = 0; Read(); }
+	}
+
+	public void Toggle()
+	{
+		if (Visible) Hide(); else Open();
+	}
+
+	private void Open()
+	{
+		page = 0;
+		Read();
+		Location = Where();
+		Show();
+		Native.SetWindowDisplayAffinity(Handle, 0x11u);   // left out of recordings, streams and screenshots
+		turn.Stop();
+		turn.Start();
+	}
+
+	private string Part() { return layout() == "Gaming" ? "game" : "code"; }
+
+	private void Turn() { page++; Read(); turn.Stop(); turn.Start(); }
+
+	private void Read()
+	{
+		shownFor = Part();
+		List<string> all = new List<string>();
+		try
+		{
+			string part = string.Empty;
+			foreach (string raw in File.ReadAllLines(Lines))
+			{
+				string s = raw.Trim();
+				if (s == string.Empty || s[0] == ';') continue;
+				if (s[0] == '[') part = s.Trim('[', ']').Trim().ToLowerInvariant();
+				else if (part == shownFor || part == "any") all.Add(s);
+			}
+		}
+		catch (Exception) { }
+		if (all.Count == 0) all.Add("Add your lines: right-click, Edit the lines");
+		int pages = (all.Count + Show_ - 1) / Show_;
+		page %= pages;
+		now = all.Skip(page * Show_).Take(Show_).ToList();
+		using (Font f = Gfx.Font_(17, false))
+		{
+			int w = Gfx.S(400), h = Gfx.S(44);
+			foreach (string s in now) h += Tall(s, f, w) + Gfx.S(10);
+			Size = new Size(w, h + Gfx.S(6));
+		}
+		using (GraphicsPath p = Gfx.Round(new RectangleF(0, 0, Width, Height), Gfx.S(12))) Region = new Region(p);
+		Invalidate();
+	}
+
+	private static int Tall(string s, Font f, int w) { return TextRenderer.MeasureText(s, f, new Size(w - Gfx.S(40), 1000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height; }
+
+	// Where you left it. The first time: the left monitor, over the corner of the OBS preview.
+	private Point Where()
+	{
+		try
+		{
+			string[] a = File.ReadAllText(Spot).Split(',');
+			Point p = new Point(int.Parse(a[0]), int.Parse(a[1]));
+			if (Mon.All().Any(m => m.WorkingArea.Contains(new Rectangle(p, Size)))) return p;
+		}
+		catch (Exception) { }
+		List<Mon> all = Mon.All().ToList();
+		Mon at = all.FirstOrDefault(x => x.Role == "left") ?? all.FirstOrDefault(x => !x.Primary) ?? all[0];
+		Rectangle w = at.WorkingArea;
+		return new Point(w.X + w.Width * 73 / 100 - Width, w.Y + w.Height * 9 / 100);
+	}
+
+	protected override void OnMouseDown(MouseEventArgs e) { grab = e.Location; moved = false; base.OnMouseDown(e); }
+
+	protected override void OnMouseMove(MouseEventArgs e)
+	{
+		if (e.Button == MouseButtons.Left && (moved || Math.Abs(e.X - grab.X) + Math.Abs(e.Y - grab.Y) > 5))
+		{
+			moved = true;
+			Location = new Point(Left + e.X - grab.X, Top + e.Y - grab.Y);
+		}
+		base.OnMouseMove(e);
+	}
+
+	protected override void OnMouseUp(MouseEventArgs e)
+	{
+		if (e.Button == MouseButtons.Left)
+		{
+			if (!moved) Turn();
+			else try { File.WriteAllText(Spot, Left + "," + Top); } catch (Exception) { }
+		}
+		base.OnMouseUp(e);
+	}
+
+	protected override void OnPaint(PaintEventArgs e)
+	{
+		Graphics g = e.Graphics;
+		g.Clear(Gfx.Base);
+		Gfx.Box(g, new Rectangle(0, 0, Width, Height), 12, Gfx.Base, Gfx.Palette[0]);
+		TextFormatFlags flat = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+		using (Font f = Gfx.Font_(12, true))
+		{
+			TextRenderer.DrawText(g, "SAY SOMETHING", f, new Point(Gfx.S(18), Gfx.S(13)), Gfx.Palette[0], flat);
+			TextRenderer.DrawText(g, "click for more", f, new Rectangle(0, Gfx.S(13), Width - Gfx.S(16), Gfx.S(20)), Gfx.Dim, flat | TextFormatFlags.Right);
+		}
+		int y = Gfx.S(40);
+		using (Font f = Gfx.Font_(17, false))
+		{
+			for (int i = 0; i < now.Count; i++)
+			{
+				int t = Tall(now[i], f, Width);
+				using (SolidBrush b = new SolidBrush(Gfx.Palette[1 + i % 4])) g.FillRectangle(b, Gfx.S(18), y + Gfx.S(3), Gfx.S(3), t - Gfx.S(5));
+				TextRenderer.DrawText(g, now[i], f, new Rectangle(Gfx.S(28), y, Width - Gfx.S(40), t), Gfx.Text, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+				y += t + Gfx.S(10);
+			}
+		}
+	}
+
+	protected override void Dispose(bool all)
+	{
+		look.Dispose();
+		turn.Dispose();
+		base.Dispose(all);
+	}
+}
+
 internal class HotkeyWindow : NativeWindow
 {
 	private readonly List<Action> actions = new List<Action>();
@@ -1897,10 +2097,11 @@ internal class HotkeyWindow : NativeWindow
 		}
 	};
 
-	private readonly Action useLayout, home;
+	private readonly Action useLayout, home, cue;
 
-	public HotkeyWindow(Action openSettings, Action useLayout, Action home)
+	public HotkeyWindow(Action openSettings, Action useLayout, Action home, Action cue)
 	{
+		this.cue = cue;
 		this.home = home;
 		this.openSettings = openSettings;
 		this.useLayout = useLayout;
@@ -1985,6 +2186,10 @@ internal class HotkeyWindow : NativeWindow
 		else if (m.Msg == Native.OpenSettingsMessage)
 		{
 			openSettings();
+		}
+		else if (m.Msg == Native.CueMessage)
+		{
+			cue();
 		}
 		else if (m.Msg == Native.HomeMessage)
 		{
@@ -3930,6 +4135,11 @@ internal static class Native
 	public static readonly int OpenSettingsMessage = RegisterWindowMessage("Sliver.OpenSettings");
 
 	public static readonly int LayoutMessage = RegisterWindowMessage("Sliver.UseLayout");
+
+	public static readonly int CueMessage = RegisterWindowMessage("Sliver.CueCard");
+
+	[DllImport("user32")]
+	public static extern bool SetWindowDisplayAffinity(IntPtr h, uint how);
 
 	public static readonly int HomeMessage = RegisterWindowMessage("Sliver.Home");
 
