@@ -2,7 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
-// 2.6: Alt+1, 2, 3... follow the tabs you can see, in order. Any other shortcut stays as set.
+// 2.6: Alt+1, 2, 3... follow the tabs you can see, counting up from the bottom of each strip. Any other shortcut stays as set.
 // 2.5: wood panels wait behind an open game, so nobody sees the desktop when it closes.
 // 2.4: the cue card, and the windows come back the moment a game closes.
 // 2.3: County Line's own launcher isn't the game. The app you were typing in can't jump back in front right after a layout switch.
@@ -26,7 +26,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.6.0.0")]
+[assembly: AssemblyVersion("2.6.1.0")]
 
 internal static class Program
 {
@@ -1371,10 +1371,10 @@ internal class Manager : ApplicationContext
 		Number();
 	}
 
-	// Zones with tabs come first, top to bottom, in the order of the layout. Then the apps that sit alone, then the closed ones.
+	// Zones with tabs come first, in the order of the layout, each counted from its bottom tab up. Then the apps that sit alone, then the closed ones.
 	private void Number()
 	{
-		List<AppDef> order = cfg.Stacks.OrderBy((Stack x) => (x.Open().Count > 1) ? 0 : 1).SelectMany((Stack x) => x.Open()).ToList();
+		List<AppDef> order = cfg.Stacks.OrderBy((Stack x) => (x.Open().Count > 1) ? 0 : 1).SelectMany((Stack x) => Enumerable.Reverse(x.Open())).ToList();
 		order.AddRange(apps.Where((AppDef a) => !a.IsOpen));
 		HashSet<string> used = new HashSet<string>(cfg.Stacks.SelectMany((Stack x) => new string[2] { x.Next, x.NextSpace }).Where((string k) => k != null));
 		bool changed = false;
