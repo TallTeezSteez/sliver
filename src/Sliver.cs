@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.2: launchers and crash windows don't count as games, and the log says which window made the layout switch.
 // 2.1: a layout can hand over to another one while a game is open on the main monitor, and take over again when it closes.
 using System;
 using System.Collections.Generic;
@@ -21,7 +22,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
 
 internal static class Program
 {
@@ -972,10 +973,12 @@ internal class Manager : ApplicationContext
 		{
 			if (!File.Exists(Settings.FileOf(cfg.WithGame))) return;
 			borrowed = cfg.WithGame;
+			Settings.Log("Game opened, " + borrowed + " layout: " + string.Join("; ", games.Where(h => !known.Contains(h)).Select(h => Native.PathOf(h) + " " + Native.RectOf(h)).ToArray()));
 			UseLayout();
 			return;
 		}
 		borrowed = null;
+		Settings.Log("Game closed, back to the " + Settings.Current() + " layout");
 		UseLayout();
 		Stack first = cfg.Stacks.FirstOrDefault(x => x.Now != null && x.Now.Front != null);
 		if (first != null) Native.Focus(first.Now.Front.Hwnd);   // ready to type the next prompt
@@ -3912,7 +3915,7 @@ internal static class Native
 	[DllImport("kernel32", CharSet = CharSet.Unicode)]
 	private static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder s, ref int size);
 
-	private static string PathOf(IntPtr h)
+	public static string PathOf(IntPtr h)
 	{
 		IntPtr p = OpenProcess(0x1000u, false, PidOf(h));
 		if (p == IntPtr.Zero) return string.Empty;
@@ -3933,6 +3936,9 @@ internal static class Native
 
 	private static readonly string[] NotGames = { "crosshairx", "unrealeditor", "ue4editor", "unity", "blender", "epicgameslauncher", "steamwebhelper", "steam", "wallpaper32", "wallpaper64", "git", "node", "code", "cmd", "powershell", "windowsterminal", "conhost" };
 
+	// Launchers sit in the same folders as the games
+	private static readonly string[] NotGameWords = { "launcher", "crash", "setup", "install", "updat", "bootstrap", "riotclient", "eadesktop", "ealink", "overlay", "webhelper", "cefsubprocess" };
+
 	public static bool IsGame(IntPtr h)
 	{
 		RECT r;
@@ -3940,7 +3946,7 @@ internal static class Native
 		int v;
 		if ((GetWindowLong(h, -20) & 0x80) != 0 || (DwmGetWindowAttribute(h, 14, out v, 4) == 0 && v != 0) || !Mon.Of(r.Rect).Primary) return false;
 		string path = PathOf(h), exe = Path.GetFileNameWithoutExtension(path);
-		if (path == string.Empty || NotGames.Contains(exe)) return false;
+		if (path == string.Empty || NotGames.Contains(exe) || NotGameWords.Any(exe.Contains)) return false;
 		return GameDirs.Any(path.Contains) || Engines.Contains(ClassOf(h));
 	}
 
