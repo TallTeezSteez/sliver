@@ -1,5 +1,7 @@
-// Sliver - keeps app windows stacked, one stack per monitor.
-// This source was recovered from Sliver.exe 1.3 on 2026-12-26, after the original file went missing.
+// Sliver - keeps app windows in zones. A zone is a monitor, or part of one, with a stack of apps in it.
+// The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
+// A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
+// 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -18,7 +20,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
 
 internal static class Program
 {
@@ -80,6 +82,14 @@ internal class Mon
 
 	public static Mon[] All()
 	{
+#if TEST
+		return Environment.GetEnvironmentVariable("MONS").Split(';').Select(delegate(string t, int i)
+		{
+			int[] p = t.Split(',').Select(int.Parse).ToArray();
+			Rectangle q = new Rectangle(p[0], p[1], p[2], p[3]);
+			return new Mon { DeviceName = "DISPLAY" + (i + 1), Bounds = q, WorkingArea = q, Primary = p[4] == 1 };
+		}).ToArray();
+#else
 		return Screen.AllScreens.Select((Screen s) => new Mon
 		{
 			DeviceName = s.DeviceName,
@@ -87,7 +97,11 @@ internal class Mon
 			WorkingArea = Native.FreeArea(s.Bounds, UseTaskbar),
 			Primary = s.Primary
 		}).ToArray();
+#endif
 	}
+
+	// left, main, top, right or bottom. Used in the settings files, so a layout keeps working if Windows renumbers the monitors.
+	public string Role { get { return Settings.Describe(this).Split(' ')[0].ToLowerInvariant(); } }
 
 	public static Mon Of(Rectangle r)
 	{
@@ -138,7 +152,41 @@ internal class Settings
 {
 	public static readonly string Dir = Path.GetDirectoryName(Application.ExecutablePath);
 
-	public static readonly string File_ = Path.Combine(Dir, "Sliver.ini");
+	public static readonly string Base = Path.Combine(Dir, "Sliver.ini");
+
+	public static readonly string LayoutDir = Path.Combine(Dir, "Layouts");
+
+	public string Layout = string.Empty;   // empty = plain Sliver.ini
+
+	public string File_ { get { return FileOf(Layout); } }
+
+	public static string FileOf(string layout) { return layout == string.Empty ? Base : Path.Combine(LayoutDir, layout + ".ini"); }
+
+	// The short name, same as on the Stream Deck keys
+	public static string Label(string n)
+	{
+		int i = Array.IndexOf(new[] { "Coding", "Testing", "Gaming", "Everyday" }, n);
+		return i < 0 ? n : new[] { "Code", "Test", "Game", "Day" }[i];
+	}
+
+	// In the order of the Stream Deck keys, then anything else by name
+	public static List<string> Layouts()
+	{
+		string[] order = { "Coding", "Testing", "Gaming", "Everyday" };
+		if (!Directory.Exists(LayoutDir)) return new List<string>();
+		return Directory.GetFiles(LayoutDir, "*.ini").Select(Path.GetFileNameWithoutExtension)
+			.OrderBy(n => Array.IndexOf(order, n) < 0 ? 99 : Array.IndexOf(order, n)).ThenBy(n => n).ToList();
+	}
+
+	public static string Current()
+	{
+		try
+		{
+			string n = File.ReadAllText(Path.Combine(LayoutDir, "current.txt")).Trim();
+			return n != string.Empty && File.Exists(FileOf(n)) ? n : string.Empty;
+		}
+		catch (Exception) { return string.Empty; }
+	}
 
 	public List<Stack> Stacks = new List<Stack>();
 
@@ -158,15 +206,16 @@ internal class Settings
 		}
 	}
 
-	public static Settings Load()
+	public static Settings Load(string layout)
 	{
 		Settings settings = new Settings();
-		settings.FirstRun = !File.Exists(File_);
+		settings.Layout = layout;
+		settings.FirstRun = !File.Exists(settings.File_);
 		Settings settings2 = settings;
 		string a = string.Empty;
 		Stack stack = null;
 		Space space = null;
-		string[] array = (!settings2.FirstRun) ? File.ReadAllLines(File_) : "[monitor]\nscreen = auto\nside = left\nnext app = Alt+Q\nnext workspace = Alt+A\n[workspace]\nname = AI\napp: T3 Code = T3 Code | Alt+1 | #CBA6F7\napp: ChatGPT = ChatGPT, Codex | Alt+2 | #A6E3A1\napp: Claude = Claude | Alt+3 | #FAB387\n".Split('\n');
+		string[] array = (!settings2.FirstRun) ? File.ReadAllLines(settings2.File_) : "[monitor]\nscreen = auto\nside = left\nnext app = Alt+Q\nnext workspace = Alt+A\n[workspace]\nname = AI\napp: T3 Code = T3 Code | Alt+1 | #CBA6F7\napp: ChatGPT = ChatGPT, Codex | Alt+2 | #A6E3A1\napp: Claude = Claude | Alt+3 | #FAB387\n".Split('\n');
 		foreach (string text in array)
 		{
 			string text2 = text.Trim();
@@ -251,6 +300,14 @@ internal class Settings
 			{
 				stack.Monitor = text4;
 			}
+			else if (text5 == "zone" && stack != null)
+			{
+				int[] p = text4.Split(' ').Where(x => x != string.Empty).Select(delegate(string x) { int v; return int.TryParse(x, out v) ? v : -1; }).ToArray();
+				if (p.Length == 4 && p.All(x => x >= 0) && p[2] >= 10 && p[3] >= 10 && p[0] + p[2] <= 100 && p[1] + p[3] <= 100)
+				{
+					stack.Share = new Rectangle(p[0], p[1], p[2], p[3]);
+				}
+			}
 			else if (text5 == "side" && stack != null)
 			{
 				stack.Right = (text4.ToLowerInvariant() == "right");
@@ -270,6 +327,7 @@ internal class Settings
 		}
 		foreach (Stack stack2 in settings2.Stacks)
 		{
+			stack2.All = settings2;
 			if (stack2.Spaces.Count == 0)
 			{
 				stack2.Spaces.Add(new Space
@@ -281,6 +339,12 @@ internal class Settings
 			{
 				stack2.NextSpace = settings2.FreeKey("Alt+A", "Alt+S", "Alt+D");
 			}
+		}
+		if (layout != string.Empty && File.Exists(Base))   // the strip width and taskbar choice are the same in every layout
+		{
+			Settings b = Load(string.Empty);
+			settings2.TabWidth = b.TabWidth;
+			settings2.UseTaskbar = b.UseTaskbar;
 		}
 		if (settings2.FirstRun)
 		{
@@ -305,13 +369,14 @@ internal class Settings
 	{
 		StringBuilder stringBuilder = new StringBuilder();
 		stringBuilder.AppendLine("; Sliver settings. Easiest to change from the Settings window: click the tray icon.");
-		stringBuilder.AppendLine("; Each [monitor] is followed by its [workspace] groups. Each app is:");
+		stringBuilder.AppendLine("; Each [monitor] is followed by its [workspace] groups. zone = left top width height, in percent of the monitor. Each app is:");
 		stringBuilder.AppendLine("; app: Name = program name(s) | hotkey | tab color | off (only if it's switched off)");
 		foreach (Stack stack in Stacks)
 		{
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("[monitor]");
 			stringBuilder.AppendLine("screen = " + stack.Monitor);
+			if (stack.Share != Stack.Whole) stringBuilder.AppendLine("zone = " + stack.Share.X + " " + stack.Share.Y + " " + stack.Share.Width + " " + stack.Share.Height);
 			stringBuilder.AppendLine("side = " + ((!stack.Right) ? "left" : "right"));
 			stringBuilder.AppendLine("next app = " + stack.Next);
 			stringBuilder.AppendLine("next workspace = " + stack.NextSpace);
@@ -335,6 +400,22 @@ internal class Settings
 	public void Save()
 	{
 		File.WriteAllText(File_, ToText());
+		if (Layout == string.Empty) return;
+		// Keep names, hotkeys and colors the same in every layout, and the look in Sliver.ini
+		foreach (string n in Layouts().Concat(new[] { string.Empty }))
+		{
+			if (n == Layout || !File.Exists(FileOf(n))) continue;
+			Settings other = Load(n);
+			string before = other.ToText();
+			foreach (AppDef a in other.Apps)
+			{
+				AppDef mine = Apps.FirstOrDefault(x => x.Matches.SequenceEqual(a.Matches));
+				if (mine == null) continue;
+				a.Name = mine.Name; a.Hotkey = mine.Hotkey; a.Color = mine.Color;
+			}
+			other.TabWidth = TabWidth; other.UseTaskbar = UseTaskbar;
+			if (other.ToText() != before) File.WriteAllText(other.File_, other.ToText());
+		}
 	}
 
 	private static string CleanName(string n)
@@ -349,22 +430,22 @@ internal class Settings
 		return apps.FirstOrDefault((AppDef a) => a.Matches.Contains(process)) ?? apps.FirstOrDefault((AppDef a) => a.Matches.Any((string m) => process.StartsWith(m, StringComparison.Ordinal) && !char.IsLetterOrDigit(process[m.Length])));
 	}
 
+	// Zones that name a monitor go there, and can share it. The rest take what's free.
 	public void AssignScreens()
 	{
-		List<Mon> free = (from s in Mon.All()
-			orderby (s.Bounds.Width < s.Bounds.Height) ? 1 : 0, s.Bounds.Left
-			select s).ToList();
-		foreach (Stack s2 in Stacks)
+		List<Mon> all = (from m in Mon.All()
+			orderby (m.Bounds.Width < m.Bounds.Height) ? 1 : 0, m.Bounds.Left
+			select m).ToList();
+		List<Mon> free = all.ToList();
+		foreach (Stack s in Stacks)
 		{
-			s2.Mon = free.FirstOrDefault((Mon x) => x.DeviceName.Equals(s2.Monitor, StringComparison.OrdinalIgnoreCase));
-			if (s2.Mon != null)
-			{
-				free.Remove(s2.Mon);
-			}
+			s.Mon = all.FirstOrDefault(x => x.DeviceName.Equals(s.Monitor, StringComparison.OrdinalIgnoreCase) || x.Role == s.Monitor.ToLowerInvariant());
+			if (s.Mon != null) free.Remove(s.Mon);
 		}
-		foreach (Stack item in Stacks.Where((Stack x) => x.Mon == null && free.Count > 0))
+		foreach (Stack s in Stacks.Where(x => x.Mon == null).ToList())
 		{
-			item.Mon = free[0];
+			if (free.Count == 0) break;
+			s.Mon = free[0];
 			free.RemoveAt(0);
 		}
 	}
@@ -413,7 +494,43 @@ internal class Space
 
 internal class Stack
 {
+	public static readonly Rectangle Whole = new Rectangle(0, 0, 100, 100);
+
 	public string Monitor = "auto";
+
+	public Rectangle Share = Whole;   // the part of the monitor this zone gets, in percent
+
+	public Settings All;
+
+	// This zone in pixels. If it's the only zone on its monitor with an app open, it gets the whole monitor.
+	public Rectangle Area
+	{
+		get
+		{
+			if (Mon == null) return Rectangle.Empty;
+			Rectangle w = Mon.WorkingArea;
+			if (Share == Whole || !All.Stacks.Any(x => x != this && x.Mon != null && x.Mon.DeviceName == Mon.DeviceName && x.Apps.Any(a => a.IsOpen))) return w;
+			return Rectangle.FromLTRB(w.X + w.Width * Share.Left / 100, w.Y + w.Height * Share.Top / 100, w.X + w.Width * Share.Right / 100, w.Y + w.Height * Share.Bottom / 100);
+		}
+	}
+
+	// Where each window came to rest after it was placed. If one moves, it's put back.
+	private readonly Dictionary<IntPtr, Rectangle> rest = new Dictionary<IntPtr, Rectangle>();
+
+	private int nudges;
+
+	public void Calm() { nudges = 0; }
+
+	public bool Strayed
+	{
+		get
+		{
+			if (nudges >= 3 || Now == null) return false;   // an app that keeps fighting back wins until the next click
+			if (!Open().Any(a => rest.ContainsKey(a.Hwnd) && rest[a.Hwnd] != Native.RectOf(a.Hwnd) && !Native.CoversMonitor(a.Hwnd))) return false;
+			nudges++;
+			return true;
+		}
+	}
 
 	public string Next = string.Empty;
 
@@ -464,7 +581,10 @@ internal class Stack
 			if (Now != null && Now.Front != null && !Native.MouseDown() && InTheWay().Count != 0 && retries++ < 5)
 			{
 				Place();
+				return;
 			}
+			rest.Clear();
+			foreach (AppDef a in Open()) rest[a.Hwnd] = Native.RectOf(a.Hwnd);
 		};
 	}
 
@@ -481,7 +601,7 @@ internal class Stack
 	private string State()
 	{
 		return string.Join(",", (from a in Open()
-			select a.Hwnd.ToString()).ToArray()) + "/" + Spaces.IndexOf(Now) + "/" + ((Mon != null) ? Mon.WorkingArea.ToString() : string.Empty);
+			select a.Hwnd.ToString()).ToArray()) + "/" + Spaces.IndexOf(Now) + "/" + Area;
 	}
 
 	public void Forget()
@@ -496,7 +616,7 @@ internal class Stack
 			return false;
 		}
 		Rectangle rectangle = Native.RectOf(h);
-		Rectangle workingArea = Mon.WorkingArea;
+		Rectangle workingArea = Area;
 		return workingArea.Contains(rectangle.X + rectangle.Width / 2, rectangle.Y + rectangle.Height / 2) && (double)rectangle.Width >= (double)workingArea.Width * 0.55 && (double)rectangle.Height >= (double)workingArea.Height * 0.55;
 	}
 
@@ -522,6 +642,26 @@ internal class Stack
 		{
 			Strip.Dispose();
 		}
+	}
+
+	// A layout starts with the first open app of the zone in front. Nothing is clicked into.
+	public void Begin()
+	{
+		foreach (Space w in Spaces)
+		{
+			w.Front = w.Apps.FirstOrDefault(a => a.On && a.Hwnd != IntPtr.Zero);
+		}
+		Now = Spaces.FirstOrDefault(w => w.Front != null);
+		if (Now == null) return;
+		if (Native.IsIconic(Now.Front.Hwnd)) Native.ShowWindow(Now.Front.Hwnd, 4);
+	}
+
+	public void Raise()
+	{
+		if (Now == null || Now.Front == null || !Now.Front.IsOpen) return;
+		Native.SetWindowPos(Now.Front.Hwnd, new IntPtr(-1), 0, 0, 0, 0, 19u);
+		Native.SetWindowPos(Now.Front.Hwnd, new IntPtr(-2), 0, 0, 0, 0, 19u);
+		Arrange();
 	}
 
 	private List<IntPtr> InTheWay()
@@ -553,7 +693,7 @@ internal class Stack
 			Strip.Hide();
 			return;
 		}
-		Rectangle workingArea = Mon.WorkingArea;
+		Rectangle workingArea = Area;
 		Rectangle r = workingArea;
 		bool flag = Now.Open().Count > 1 || OpenSpaces().Count > 1;
 		if (flag)
@@ -676,7 +816,7 @@ internal class Manager : ApplicationContext
 
 	public Manager()
 	{
-		keys = new HotkeyWindow(OpenSettings);
+		keys = new HotkeyWindow(OpenSettings, UseLayout);
 		tray.Icon = MakeIcon();
 		tray.Text = "Sliver";
 		tray.ContextMenuStrip = new ContextMenuStrip();
@@ -749,7 +889,7 @@ internal class Manager : ApplicationContext
 				stack.Dispose();
 			}
 		}
-		cfg = Settings.Load();
+		cfg = Settings.Load(Settings.Current());
 		Mon.UseTaskbar = cfg.UseTaskbar;
 		cfg.AssignScreens();
 		apps = cfg.Apps.Where((AppDef a) => a.On).ToList();
@@ -776,6 +916,23 @@ internal class Manager : ApplicationContext
 		}
 	}
 
+	// The layout keys write current.txt, then send a message that ends up here.
+	private void UseLayout()
+	{
+		if (paused) TogglePause();
+		LoadSettings();
+		Scan();
+		foreach (Stack s in cfg.Stacks) s.Begin();
+		foreach (Stack s in cfg.Stacks) s.Arrange();   // also with a game in front: nothing here takes the focus
+		foreach (Stack s in cfg.Stacks) s.Raise();
+		// If the app you were in is now behind another tab, move the focus to that tab, or it would jump back up.
+		IntPtr fg = Native.GetForegroundWindow();
+		AppDef mine = apps.FirstOrDefault(a => a.Hwnd != IntPtr.Zero && a.Hwnd == fg);
+		if (mine != null && mine.Stack.Now != null && mine.Stack.Now.Front != null && mine.Stack.Now.Front != mine) Native.SetForegroundWindow(mine.Stack.Now.Front.Hwnd);
+		seen = Native.GetForegroundWindow();
+		if (window != null && window.Visible) window.LayoutChanged();
+	}
+
 	private void Tick()
 	{
 		UpdateGameState();
@@ -792,7 +949,7 @@ internal class Manager : ApplicationContext
 				Scan();
 				foreach (Stack stack in cfg.Stacks)
 				{
-					if (stack.Changed)
+					if (stack.Changed || (!Native.MouseDown() && stack.Strayed))
 					{
 						ArrangeSoon(stack);
 					}
@@ -811,6 +968,7 @@ internal class Manager : ApplicationContext
 		Scan();
 		IntPtr fg = Native.GetForegroundWindow();
 		seen = fg;
+		foreach (Stack s in cfg.Stacks) s.Calm();
 		AppDef appDef = apps.FirstOrDefault((AppDef a) => a.Hwnd != IntPtr.Zero && a.Hwnd == fg);
 		if (appDef == null)
 		{
@@ -1086,6 +1244,13 @@ internal class Manager : ApplicationContext
 	{
 		ToolStripItemCollection items = tray.ContextMenuStrip.Items;
 		items.Clear();
+		string on = Settings.Current();
+		foreach (string n in Settings.Layouts())
+		{
+			string name = n;
+			Item(items, Settings.Label(name), name == on, delegate { StartLayout(name); });
+		}
+		if (items.Count > 0) items.Add(new ToolStripSeparator());
 		Item(items, "Settings", false, delegate
 		{
 			OpenSettings();
@@ -1099,6 +1264,18 @@ internal class Manager : ApplicationContext
 		{
 			Quit();
 		});
+	}
+
+	private void StartLayout(string name)
+	{
+		try
+		{
+			string exe = Path.Combine(Settings.LayoutDir, name + ".exe");
+			if (File.Exists(exe)) { Process.Start(exe); return; }   // that also opens the apps and tells OBS
+			File.WriteAllText(Path.Combine(Settings.LayoutDir, "current.txt"), name);
+			UseLayout();
+		}
+		catch (Exception e) { Settings.Log(e.ToString()); Tip("Couldn't switch to " + Settings.Label(name) + "."); }
 	}
 
 	private void OpenSettings()
@@ -1614,9 +1791,12 @@ internal class HotkeyWindow : NativeWindow
 		}
 	};
 
-	public HotkeyWindow(Action openSettings)
+	private readonly Action useLayout;
+
+	public HotkeyWindow(Action openSettings, Action useLayout)
 	{
 		this.openSettings = openSettings;
+		this.useLayout = useLayout;
 		CreateHandle(new CreateParams());
 	}
 
@@ -1698,6 +1878,10 @@ internal class HotkeyWindow : NativeWindow
 		else if (m.Msg == Native.OpenSettingsMessage)
 		{
 			openSettings();
+		}
+		else if (m.Msg == Native.LayoutMessage)
+		{
+			useLayout();
 		}
 		else
 		{
@@ -2761,9 +2945,26 @@ internal class SettingsWindow : Form
 		e.Cancel = true;
 	}
 
+	private string editing;   // the layout this window is showing
+
+	private void Edit(string layout)
+	{
+		if (layout == editing || (Dirty && !SaveNow())) return;
+		editing = layout;
+		shown = 0;
+		LoadDraft();
+		Later();
+	}
+
+	// A layout key was pressed. Follow along unless there's something unsaved.
+	public void LayoutChanged()
+	{
+		if (!Dirty) Edit(Settings.Current());
+	}
+
 	private void LoadDraft()
 	{
-		draft = Settings.Load();
+		draft = Settings.Load(editing ?? (editing = Settings.Current()));
 		saved = draft.ToText();
 		startUp = Manager.StartsWithWindows;
 		BuildPage();
@@ -2828,30 +3029,38 @@ internal class SettingsWindow : Form
 		int num2 = S(592);
 		int num3 = S(20);
 		int num4 = num;
-		for (int k = 0; k < draft.Stacks.Count; k++)
+		List<string> layouts = Settings.Layouts();
+		if (layouts.Count > 0)
+		{
+			int wide = (num2 - S(8) * (layouts.Count - 1)) / layouts.Count;
+			foreach (string layout in layouts)
+			{
+				string name = layout;
+				PushButton b = new PushButton(Settings.Label(name), name == editing) { Bounds = new Rectangle(num4, num3, wide, S(34)) };
+				b.Click += delegate { Edit(name); };
+				page.Controls.Add(b);
+				num4 += wide + S(8);
+			}
+			num3 += S(50);
+			Put(page, "Zones in this layout", num, num3, num2, 13, false, Gfx.Dim);
+			num3 += S(26);
+			num4 = num;
+		}
+		for (int k = 0; k <= draft.Stacks.Count; k++)
 		{
 			int i = k;
-			PushButton pushButton = new PushButton(TitleOf(draft.Stacks[k]), k == shown);
-			pushButton.Bounds = new Rectangle(num4, num3, S(132), S(34));
-			PushButton pushButton2 = pushButton;
-			pushButton2.Click += delegate
+			bool add = k == draft.Stacks.Count;
+			if (add && k >= 8) break;
+			if (k > 0 && k % 4 == 0) { num4 = num; num3 += S(42); }
+			PushButton b = new PushButton(add ? "+  Zone" : TitleOf(draft.Stacks[k]), k == shown) { Bounds = new Rectangle(num4, num3, S(142), S(34)) };
+			b.Click += delegate
 			{
+				if (add) { AddStack(); return; }
 				shown = i;
 				Later();
 			};
-			page.Controls.Add(pushButton2);
-			num4 += S(140);
-		}
-		if (draft.Stacks.Count < Mon.All().Length)
-		{
-			PushButton pushButton = new PushButton("+  Monitor", false);
-			pushButton.Bounds = new Rectangle(num4, num3, S(104), S(34));
-			PushButton pushButton3 = pushButton;
-			pushButton3.Click += delegate
-			{
-				AddStack();
-			};
-			page.Controls.Add(pushButton3);
+			page.Controls.Add(b);
+			num4 += S(150);
 		}
 		num3 = MonitorPage(draft.Stacks[shown], num, num3 + S(50), num2);
 		Put(page, "Look and startup", num, num3, num2, 17, true, Gfx.Text);
@@ -2897,7 +3106,21 @@ internal class SettingsWindow : Form
 
 	private static string TitleOf(Stack s)
 	{
-		return (s.Mon != null) ? Settings.Describe(s.Mon) : "No monitor";
+		if (s.Mon == null) return "No monitor";
+		string where = Settings.Describe(s.Mon);
+		return s.Share == Stack.Whole ? where : where.Split(' ')[0] + ", " + NameOf(s.Share).ToLowerInvariant();
+	}
+
+	private static readonly string[] ZoneNames = { "Whole monitor", "Left half", "Right half", "Left 60%", "Right 40%", "Left 40%", "Right 60%", "Left 2/3", "Right 1/3", "Left 1/3", "Right 2/3", "Top half", "Bottom half" };
+
+	private static readonly string[] ZoneShares = { "0 0 100 100", "0 0 50 100", "50 0 50 100", "0 0 60 100", "60 0 40 100", "0 0 40 100", "40 0 60 100", "0 0 67 100", "67 0 33 100", "0 0 33 100", "33 0 67 100", "0 0 100 50", "0 50 100 50" };
+
+	private static string TextOf(Rectangle r) { return r.X + " " + r.Y + " " + r.Width + " " + r.Height; }
+
+	private static string NameOf(Rectangle share)
+	{
+		int i = Array.IndexOf(ZoneShares, TextOf(share));
+		return i < 0 ? share.Width + "% x " + share.Height + "%" : ZoneNames[i];
 	}
 
 	private int MonitorPage(Stack s, int left, int y, int wide)
@@ -2908,12 +3131,12 @@ internal class SettingsWindow : Form
 		string[] values = new string[1]
 		{
 			"auto"
-		}.Concat(source.Select((Mon x) => x.DeviceName)).ToArray();
+		}.Concat(source.Select((Mon x) => (source.Count(z => z.Role == x.Role) == 1) ? x.Role : x.DeviceName)).ToArray();
 		string[] labels = new string[1]
 		{
 			"Automatic"
 		}.Concat(source.Select(Settings.Describe)).ToArray();
-		Picker picker = new Picker(values, labels, s.Monitor, "Which monitor");
+		Picker picker = new Picker(values, labels, (s.Mon == null || s.Monitor == "auto") ? s.Monitor : (values.Contains(s.Mon.Role) ? s.Mon.Role : s.Mon.DeviceName), "Which monitor");
 		picker.Size = new Size(S(150), S(30));
 		Picker picker2 = picker;
 		picker2.Changed += delegate(string v)
@@ -2953,12 +3176,26 @@ internal class SettingsWindow : Form
 			s.NextSpace = k;
 			Changed();
 		};
+		string[] shares = ZoneShares, names = ZoneNames;
+		if (Array.IndexOf(shares, TextOf(s.Share)) < 0)
+		{
+			shares = shares.Concat(new[] { TextOf(s.Share) }).ToArray();
+			names = names.Concat(new[] { NameOf(s.Share) }).ToArray();
+		}
+		Picker part = new Picker(shares, names, TextOf(s.Share), "Which part of the monitor") { Size = new Size(S(150), S(30)) };
+		part.Changed += delegate(string v)
+		{
+			int[] p = v.Split(' ').Select(int.Parse).ToArray();
+			s.Share = new Rectangle(p[0], p[1], p[2], p[3]);
+			Later();
+		};
 		CardPanel cardPanel = new CardPanel();
-		cardPanel.Bounds = new Rectangle(left, y, wide, S(100));
+		cardPanel.Bounds = new Rectangle(left, y, wide, S(144));
 		CardPanel cardPanel2 = cardPanel;
 		int num = wide / 2;
 		Option(cardPanel2, "Monitor", picker2, 0, 0, num);
-		Option(cardPanel2, "Strip side", picker3, 0, 1, num);
+		Option(cardPanel2, "Part of it", part, 0, 1, num);
+		Option(cardPanel2, "Strip side", picker3, 0, 2, num);
 		Option(cardPanel2, "Next app", keyBox2, num, 0, num);
 		Option(cardPanel2, "Next workspace", keyBox3, num, 1, num);
 		page.Controls.Add(cardPanel2);
@@ -2989,12 +3226,12 @@ internal class SettingsWindow : Form
 		page.Controls.Add(pushButton2);
 		if (draft.Stacks.Count > 1)
 		{
-			pushButton = new PushButton("Remove this monitor", false);
+			pushButton = new PushButton("Remove this zone", false);
 			pushButton.Bounds = new Rectangle(left + wide - S(170), y, S(170), S(34));
 			PushButton pushButton3 = pushButton;
 			pushButton3.Click += delegate
 			{
-				if (Sure(s.Apps.Count(), "this monitor"))
+				if (Sure(s.Apps.Count(), "this zone"))
 				{
 					draft.Stacks.Remove(s);
 					Later();
@@ -3077,16 +3314,13 @@ internal class SettingsWindow : Form
 
 	private void AddStack()
 	{
-		List<string> used = (from x in draft.Stacks
-			where x.Mon != null
-			select x.Mon.DeviceName).ToList();
-		Mon mon = (from x in Mon.All()
-			orderby x.Primary ? 1 : 0
-			select x).FirstOrDefault((Mon x) => !used.Contains(x.DeviceName));
+		Mon mon = Mon.All().OrderBy(x => x.Primary ? 1 : 0).FirstOrDefault(x => !draft.Stacks.Any(y => y.Mon != null && y.Mon.DeviceName == x.DeviceName)) ?? draft.Stacks[shown].Mon;
 		if (mon != null)
 		{
 			Stack stack = new Stack();
-			stack.Monitor = mon.DeviceName;
+			stack.All = draft;
+			stack.Monitor = Mon.All().Count(x => x.Role == mon.Role) == 1 ? mon.Role : mon.DeviceName;
+			if (draft.Stacks.Any(y => y.Mon != null && y.Mon.DeviceName == mon.DeviceName)) stack.Share = new Rectangle(50, 0, 50, 100);
 			stack.Next = draft.FreeKey("Alt+Q", "Alt+W", "Alt+E");
 			stack.NextSpace = draft.FreeKey("Alt+A", "Alt+S", "Alt+D");
 			Stack stack2 = stack;
@@ -3349,12 +3583,11 @@ internal class SettingsWindow : Form
 			Say(grouping.ElementAt(0).Name + " and " + grouping.ElementAt(1).Name + " both use " + grouping.Key + ".", Gfx.Bad);
 			return false;
 		}
-		IGrouping<string, Stack> grouping2 = (from x in draft.Stacks
-			where x.Monitor != "auto"
-			group x by x.Monitor).FirstOrDefault((IGrouping<string, Stack> g) => g.Count() > 1);
-		if (grouping2 != null)
+		draft.AssignScreens();
+		Stack over = draft.Stacks.FirstOrDefault(x => x.Mon != null && draft.Stacks.Any(z => z != x && z.Mon != null && z.Mon.DeviceName == x.Mon.DeviceName && z.Share.IntersectsWith(x.Share)));
+		if (over != null)
 		{
-			Say("Two of these are set to the same monitor.", Gfx.Bad);
+			Say("Two zones on the " + Settings.Describe(over.Mon).ToLowerInvariant() + " overlap.", Gfx.Bad);
 			return false;
 		}
 		try
@@ -3584,6 +3817,8 @@ internal static class Native
 	}
 
 	public static readonly int OpenSettingsMessage = RegisterWindowMessage("Sliver.OpenSettings");
+
+	public static readonly int LayoutMessage = RegisterWindowMessage("Sliver.UseLayout");
 
 	[DllImport("user32")]
 	public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
