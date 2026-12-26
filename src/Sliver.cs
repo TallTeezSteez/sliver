@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.3: County Line's own launcher isn't the game. The app you were typing in can't jump back in front right after a layout switch.
 // 2.2: launchers and crash windows don't count as games, and the log says which window made the layout switch.
 // 2.1: a layout can hand over to another one while a game is open on the main monitor, and take over again when it closes.
 using System;
@@ -22,7 +23,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
 
 internal static class Program
 {
@@ -1006,9 +1007,29 @@ internal class Manager : ApplicationContext
 		// If the app you were in is now behind another tab, move the focus to that tab, or it would jump back up.
 		IntPtr fg = Native.GetForegroundWindow();
 		AppDef mine = apps.FirstOrDefault(a => a.Hwnd != IntPtr.Zero && a.Hwnd == fg);
-		if (mine != null && mine.Stack.Now != null && mine.Stack.Now.Front != null && mine.Stack.Now.Front != mine) Native.SetForegroundWindow(mine.Stack.Now.Front.Hwnd);
+		if (mine != null && mine.Stack.Now != null && mine.Stack.Now.Front != null && mine.Stack.Now.Front != mine) Native.Focus(mine.Stack.Now.Front.Hwnd);
 		seen = Native.GetForegroundWindow();
+		quiet = DateTime.UtcNow.AddMilliseconds(1800);
 		if (window != null && window.Visible) window.LayoutChanged();
+	}
+
+	// Right after a layout switch, windows opening, closing and minimizing push the focus around. None of that is you picking a tab.
+	private DateTime quiet = DateTime.MinValue;
+
+	private bool Quiet()
+	{
+		if (quiet == DateTime.MinValue) return false;
+		if (DateTime.UtcNow < quiet) return true;
+		quiet = DateTime.MinValue;
+		IntPtr fg = Native.GetForegroundWindow();
+		AppDef a = apps.FirstOrDefault(x => x.Hwnd != IntPtr.Zero && x.Hwnd == fg);
+		if (a != null && a.Stack.Now != null && a.Stack.Now.Front != null && a.Stack.Now.Front != a)
+		{
+			a.Stack.Raise();
+			Native.Focus(a.Stack.Now.Front.Hwnd);
+			seen = Native.GetForegroundWindow();
+		}
+		return false;
 	}
 
 	private void Tick()
@@ -1017,8 +1038,9 @@ internal class Manager : ApplicationContext
 		UpdateGameState();
 		if (!paused && !gameUp && !mouseUp.Enabled)
 		{
+			bool still = Quiet();
 			IntPtr fg = Native.GetForegroundWindow();
-			if (fg != seen || apps.Any((AppDef a) => (a.Stack.Now != a.Space || a.Space.Front != a) && a.Hwnd != IntPtr.Zero && a.Hwnd == fg))
+			if (!still && (fg != seen || apps.Any((AppDef a) => (a.Stack.Now != a.Space || a.Space.Front != a) && a.Hwnd != IntPtr.Zero && a.Hwnd == fg)))
 			{
 				ForegroundChanged();
 			}
@@ -1056,6 +1078,11 @@ internal class Manager : ApplicationContext
 			{
 				appDef.Hwnd = fg;
 			}
+		}
+		if (appDef != null && Quiet() && appDef.Stack.Now != null && appDef.Stack.Now.Front != null && appDef.Stack.Now.Front != appDef)
+		{
+			appDef.Stack.Raise();
+			return;
 		}
 		if (appDef != null)
 		{
@@ -3929,10 +3956,13 @@ internal static class Native
 	}
 
 	// Same list as in Layouts.cs
-	private static readonly string[] GameDirs = { "\\steamapps\\common\\", "\\epic games\\", "\\battlestate games\\", "\\call of duty", "\\riot games\\", "\\xboxgames\\", "\\delta force", "\\ea games\\", "\\gog games\\", "\\county line", "\\county-line", "\\countyline", "\\bellwake" };
+	private static readonly string[] GameDirs = { "\\steamapps\\common\\", "\\epic games\\", "\\battlestate games\\", "\\call of duty", "\\riot games\\", "\\xboxgames\\", "\\delta force", "\\ea games\\", "\\gog games\\" };
+
+	// The owner's own games come with a launcher window from the same folder, so for these the window itself has to look like a game
+	private static readonly string[] OwnGames = { "\\county line", "\\county-line", "\\countyline", "\\bellwake" };
 
 	// Test builds can run from any folder, so also go by the kind of window the game engines make
-	private static readonly string[] Engines = { "UnityWndClass", "UnrealWindow", "SDL_app", "GLFW30" };
+	private static readonly string[] Engines = { "UnityWndClass", "UnrealWindow", "SDL_app", "GLFW30", "Engine" };
 
 	private static readonly string[] NotGames = { "crosshairx", "unrealeditor", "ue4editor", "unity", "blender", "epicgameslauncher", "steamwebhelper", "steam", "wallpaper32", "wallpaper64", "git", "node", "code", "cmd", "powershell", "windowsterminal", "conhost" };
 
@@ -3947,7 +3977,7 @@ internal static class Native
 		if ((GetWindowLong(h, -20) & 0x80) != 0 || (DwmGetWindowAttribute(h, 14, out v, 4) == 0 && v != 0) || !Mon.Of(r.Rect).Primary) return false;
 		string path = PathOf(h), exe = Path.GetFileNameWithoutExtension(path);
 		if (path == string.Empty || NotGames.Contains(exe) || NotGameWords.Any(exe.Contains)) return false;
-		return GameDirs.Any(path.Contains) || Engines.Contains(ClassOf(h));
+		return GameDirs.Any(path.Contains) || Engines.Contains(ClassOf(h)) || (OwnGames.Any(path.Contains) && CoversMonitor(h));
 	}
 
 	// Windows only lets a program take the focus right after some input, so send an empty key press first.
