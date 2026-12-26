@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.6: Alt+1, 2, 3... follow the tabs you can see, in order. Any other shortcut stays as set.
 // 2.5: wood panels wait behind an open game, so nobody sees the desktop when it closes.
 // 2.4: the cue card, and the windows come back the moment a game closes.
 // 2.3: County Line's own launcher isn't the game. The app you were typing in can't jump back in front right after a layout switch.
@@ -25,7 +26,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.5.0.0")]
+[assembly: AssemblyVersion("2.6.0.0")]
 
 internal static class Program
 {
@@ -125,6 +126,11 @@ internal class AppDef
 	public string[] Matches;
 
 	public string Hotkey = string.Empty;
+
+	public string Key = string.Empty;   // the one it has right now
+
+	// Alt and a number means "number me with the rest". Which number is worked out from what's on screen.
+	public static bool InOrder(string k) { return k != null && k.Length == 5 && k.StartsWith("Alt+") && k[4] >= '1' && k[4] <= '9'; }
 
 	public Color Color;
 
@@ -618,7 +624,7 @@ internal class Stack
 	private string State()
 	{
 		return string.Join(",", (from a in Open()
-			select a.Hwnd.ToString()).ToArray()) + "/" + Spaces.IndexOf(Now) + "/" + Area;
+			select a.Hwnd + a.Key).ToArray()) + "/" + Spaces.IndexOf(Now) + "/" + Area;
 	}
 
 	public void Forget()
@@ -1227,7 +1233,7 @@ internal class Manager : ApplicationContext
 				foreach (AppDef app2 in apps)
 				{
 					AppDef app = app2;
-					AddKey(app2.Hotkey, delegate
+					AddKey(app2.Key, delegate
 					{
 						Scan();
 						Activate(app);
@@ -1361,6 +1367,36 @@ internal class Manager : ApplicationContext
 			{
 				stack.Now = ((!topmost.TryGetValue(stack, out value)) ? null : value.Space);
 			}
+		}
+		Number();
+	}
+
+	// Zones with tabs come first, top to bottom, in the order of the layout. Then the apps that sit alone, then the closed ones.
+	private void Number()
+	{
+		List<AppDef> order = cfg.Stacks.OrderBy((Stack x) => (x.Open().Count > 1) ? 0 : 1).SelectMany((Stack x) => x.Open()).ToList();
+		order.AddRange(apps.Where((AppDef a) => !a.IsOpen));
+		HashSet<string> used = new HashSet<string>(cfg.Stacks.SelectMany((Stack x) => new string[2] { x.Next, x.NextSpace }).Where((string k) => k != null));
+		bool changed = false;
+		int n = 1;
+		foreach (AppDef a in order)
+		{
+			string key = a.Hotkey;
+			if (AppDef.InOrder(key))
+			{
+				while (n < 10 && used.Contains("Alt+" + n)) n++;
+				key = (n < 10) ? "Alt+" + n++ : string.Empty;
+			}
+			if (a.Key != key)
+			{
+				a.Key = key;
+				changed = true;
+			}
+		}
+		if (changed && hotkeysOn)
+		{
+			SetHotkeys(false);
+			SetHotkeys(true);
 		}
 	}
 
@@ -1687,7 +1723,7 @@ internal class Strip : Form
 				{
 					App = a,
 					Name = a.Name,
-					Key = ((!string.IsNullOrEmpty(a.Hotkey)) ? a.Hotkey.Split('+').Last().Trim() : string.Empty)
+					Key = ((!string.IsNullOrEmpty(a.Key)) ? a.Key.Split('+').Last().Trim() : string.Empty)
 				}).ToList();
 			int num2 = size.Height - num - 8;
 			foreach (Item item4 in list3)
@@ -1746,6 +1782,10 @@ internal class Strip : Form
 	{
 		Graphics graphics = e.Graphics;
 		graphics.Clear(Back);
+		if (stack.Now == null)
+		{
+			return;   // between two layouts
+		}
 		graphics.SmoothingMode = SmoothingMode.AntiAlias;
 		graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
 		using (FontFamily font = Font_())
@@ -2864,7 +2904,7 @@ internal class KeyBox : Ui
 	{
 		Gfx.Box(g, base.ClientRectangle, 7, Gfx.Field, base.Edge);
 		bool flag = combo == string.Empty && typing == string.Empty;
-		string text = (typing != string.Empty) ? typing : (Focused ? "Press keys" : ((!(combo == string.Empty)) ? combo : "None"));
+		string text = (typing != string.Empty) ? typing : (Focused ? "Press keys" : (AppDef.InOrder(combo) ? "In order" : (!(combo == string.Empty)) ? combo : "None"));
 		TextRenderer.DrawText(g, text, Font, base.ClientRectangle, (!(typing != string.Empty) && (Focused || flag)) ? Gfx.Dim : Gfx.Text, TextFormatFlags.EndEllipsis | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 	}
 
@@ -4040,7 +4080,7 @@ internal class SettingsWindow : Form
 			select new
 			{
 				Name = a.Name,
-				Key = a.Hotkey
+				Key = AppDef.InOrder(a.Hotkey) ? string.Empty : a.Hotkey
 			}).ToList();
 		list.AddRange(draft.Stacks.Select((Stack x) => new
 		{
