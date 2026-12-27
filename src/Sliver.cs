@@ -2,6 +2,8 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 3.2: an app dropped in a corner stays a quarter, even when the space next to it is empty. An app alone on a screen can be dropped on a half or a quarter too.
+//      The line comes up the moment the mouse is near it, even with a game open or right after a click.
 // 3.1: a new logo, a light theme, the line between apps shows only when the mouse is on it, apps touch, the tabs sit in front of the apps' resize edges,
 //      and the settings window is three pages (Layouts with a picture of the screens, Shortcuts, General). The Stream Deck has its own fixed shortcuts.
 // 3.0: drag the line between two apps, drag an app to an edge, a corner or onto another zone, full screen and back with one key,
@@ -32,7 +34,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("3.1.0.0")]
+[assembly: AssemblyVersion("3.2.0.0")]
 
 internal static class Program
 {
@@ -340,6 +342,7 @@ internal class Settings
 			{
 				stack.Right = (text4.ToLowerInvariant() == "right");
 			}
+			else if (text5 == "exact" && stack != null) stack.Exact = text4.ToLowerInvariant() == "yes";
 			else if (text5 == "when a game opens")
 			{
 				settings2.WithGame = text4;
@@ -421,6 +424,7 @@ internal class Settings
 			stringBuilder.AppendLine("[monitor]");
 			stringBuilder.AppendLine("screen = " + stack.Monitor);
 			if (stack.Share != Stack.Whole) stringBuilder.AppendLine("zone = " + stack.ZoneText);
+			if (stack.Exact && stack.Share != Stack.Whole) stringBuilder.AppendLine("exact = yes");
 			stringBuilder.AppendLine("side = " + ((!stack.Right) ? "left" : "right"));
 			stringBuilder.AppendLine("next app = " + stack.Next);
 			stringBuilder.AppendLine("next workspace = " + stack.NextSpace);
@@ -558,6 +562,8 @@ internal class Stack
 
 	public RectangleF Fine = new RectangleF(0, 0, 100, 100);   // the part of the monitor this zone gets, in percent
 
+	public bool Exact;   // dropped in a corner by hand: it stays that size, even with empty space beside it
+
 	// The same in whole percents, for the Settings window
 	public Rectangle Share
 	{
@@ -581,10 +587,11 @@ internal class Stack
 		get
 		{
 			if (Full || All == null) return new RectangleF(0, 0, 100, 100);
+			if (Exact) return Fine;
 			List<Stack> there = All.Stacks.Where(x => x == this || Neighbor(x)).ToList();
 			List<Stack> open = there.Where(x => x == this || x.Apps.Any(a => a.IsOpen)).ToList();
 			if (open.Count == 1) return new RectangleF(0, 0, 100, 100);
-			return open.Count == there.Count ? Fine : Tiles.Fill(open.Select(x => x.Fine).ToList())[open.IndexOf(this)];
+			return open.Count == there.Count ? Fine : Tiles.Fill(open.Select(x => x.Fine).ToList(), open.Select(x => x.Exact).ToList())[open.IndexOf(this)];
 		}
 	}
 
@@ -4151,7 +4158,7 @@ internal class SettingsWindow : Form
 	{
 		List<Stack> rest = draft.Stacks.Where(x => x != s && x.Mon != null && s.Mon != null && x.Mon.DeviceName == s.Mon.DeviceName).ToList();
 		List<RectangleF> all = Tiles.Fill(rest.Select(x => x.Fine).ToList());
-		for (int i = 0; i < rest.Count; i++) rest[i].Fine = all[i];
+		for (int i = 0; i < rest.Count; i++) { rest[i].Fine = all[i]; rest[i].Exact = false; }
 	}
 
 	private void AddStack(Mon mon)
@@ -5140,6 +5147,32 @@ internal static class Native
 
 	public static IntPtr Above(IntPtr h) { return GetWindow(h, 3u); }
 
+	[DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
+
+	[DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr h, uint kind);
+
+	[StructLayout(LayoutKind.Sequential)] private struct CURSORINFO { public int Size, Flags; public IntPtr Cursor; public Point At; }
+
+	[DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CURSORINFO i);
+
+	[DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] private static extern int DwmGetInt(IntPtr h, int what, out int v, int size);
+
+	public static IntPtr TopAt(Point p) { return GetAncestor(WindowFromPoint(p), 2); }
+
+	// The mouse shows a resize arrow
+	public static bool Arrows(bool upright)
+	{
+		var i = new CURSORINFO { Size = Marshal.SizeOf(typeof(CURSORINFO)) };
+		return GetCursorInfo(ref i) && i.Cursor == (upright ? Cursors.SizeWE : Cursors.SizeNS).Handle;
+	}
+
+	// Suspended Store apps count as visible windows, but nobody can see them
+	public static bool Cloaked(IntPtr h)
+	{
+		int v;
+		try { return DwmGetInt(h, 14, out v, 4) == 0 && v != 0; } catch (Exception) { return false; }
+	}
+
 	public static bool OnTop(IntPtr h) { return (GetWindowLong(h, -20) & 8) != 0; }
 
 	// What you see of a window, without the invisible border around it
@@ -5304,7 +5337,7 @@ internal class Line
 			int at = Upright ? w.X + (int)Math.Round(w.Width * At / 100f) : w.Y + (int)Math.Round(w.Height * At / 100f);
 			int a = Upright ? w.Y + (int)Math.Round(w.Height * From / 100f) : w.X + (int)Math.Round(w.Width * From / 100f);
 			int b = Upright ? w.Y + (int)Math.Round(w.Height * To / 100f) : w.X + (int)Math.Round(w.Width * To / 100f);
-			int half = Tiles.Gap / 2, more = Math.Max(0, (int)(8 * Math.Max(1f, Native.ScaleAt(new Point(w.X + 10, w.Y + 10)))) - 2 * half);
+			int half = Tiles.Gap / 2, more = Math.Max(0, (int)(12 * Math.Max(1f, Native.ScaleAt(new Point(w.X + 10, w.Y + 10)))) - 2 * half);
 			bool left = Upright && Before.Any(s => s.Right && Tabs(s)), right = Upright && After.Any(s => !s.Right && Tabs(s));
 			int lo = left == right ? more / 2 : left ? 0 : more, from = at - half - lo, thick = 2 * half + more;
 			return Upright ? new Rectangle(from, a, thick, b - a) : new Rectangle(a, from, b - a, thick);
@@ -5343,7 +5376,7 @@ internal static class Tiles
 	}
 
 	// Puts one of Sliver's own windows right above the apps in these zones, but under any other window that covers it there.
-	public static void Over(Form f, List<Stack> zones, IEnumerable<IntPtr> fronts)
+	public static void Over(Form f, List<Stack> zones, IEnumerable<IntPtr> fronts, bool always)
 	{
 		var mine = new HashSet<IntPtr>(zones.SelectMany(s => s.Apps).Where(a => a.IsOpen && !a.Free).SelectMany(a => a.Windows.Concat(new[] { a.Hwnd })));
 		var must = new HashSet<IntPtr>(fronts);
@@ -5364,7 +5397,7 @@ internal static class Tiles
 				if (!Native.IsWindowVisible(h)) return true;
 				Control c = Control.FromHandle(h);
 				if (c is Strip || c is Ghost) return true;
-				if (found && Native.RectOf(h).IntersectsWith(r)) found = false;
+				if (found && !always && Native.RectOf(h).IntersectsWith(r) && !Native.Cloaked(h)) found = false;
 			}
 			last = h;
 			met = false;
@@ -5376,11 +5409,12 @@ internal static class Tiles
 	}
 
 	// Grows zones into empty room next to them, sideways first.
-	public static List<RectangleF> Fill(List<RectangleF> all)
+	public static List<RectangleF> Fill(List<RectangleF> all, List<bool> fixedSize = null)
 	{
 		List<RectangleF> list = all.ToList();
 		for (int i = 0; i < list.Count; i++)
 		{
+			if (fixedSize != null && fixedSize[i]) continue;
 			RectangleF me = list[i];
 			List<RectangleF> others = list.Where((x, n) => n != i).ToList();
 			var row = others.Where(o => Overlap(o.Top, o.Bottom, me.Top, me.Bottom)).ToList();
@@ -5499,6 +5533,8 @@ internal class Landing
 
 	public readonly List<Stack> Folded = new List<Stack>();   // no room left: their apps become tabs beside the dragged one
 
+	public bool Exact;
+
 	public Rectangle Pixels { get { return Join != null ? Join.Area : Tiles.Pixels(Mon.WorkingArea, Spot); } }
 
 	private const float Small = 20f;
@@ -5511,7 +5547,7 @@ internal class Landing
 		bool left = x < edge, right = x > 100 - edge, low = y > 100 - edge;
 		List<Stack> open = Tiles.OpenOn(cfg, m);
 		bool alone = open.All(s => s.Open().All(a => a == app));
-		if (alone) return open.Count > 0 && !app.Free ? null : new Landing { Mon = m, Spot = new RectangleF(0, 0, 100, 100), Name = "Whole screen" };
+		if (alone && !left && !right && !low) return open.Count > 0 && !app.Free && !app.Stack.Exact ? null : new Landing { Mon = m, Spot = new RectangleF(0, 0, 100, 100), Name = "Whole screen" };
 		if (open.Any(s => s.Full)) left = right = low = false;
 		if (left || right || low)
 		{
@@ -5527,6 +5563,10 @@ internal class Landing
 		return new Landing { Mon = m, Join = over, Name = "Tab with " + over.Now.Front.Name };
 	}
 
+	private static bool Hit(RectangleF a, RectangleF b) { RectangleF i = RectangleF.Intersect(a, b); return i.Width >= 0.3f && i.Height >= 0.3f; }
+
+	public static bool Same(RectangleF a, RectangleF b) { return Tiles.Same(a.Left, b.Left) && Tiles.Same(a.Top, b.Top) && Tiles.Same(a.Right, b.Right) && Tiles.Same(a.Bottom, b.Bottom); }
+
 	public static Landing Split(Settings cfg, AppDef app, Mon m, RectangleF want, string name)
 	{
 		var land = new Landing { Mon = m, Name = name };
@@ -5535,7 +5575,8 @@ internal class Landing
 		var rooms = zones.ToDictionary(s => s, s => s.Full ? s.Fine : s.Room);
 		var pushed = new List<Stack>();
 		bool half = want.Width > 99 || want.Height > 99;
-		if (half && zones.Count > 0)
+		land.Exact = !half || zones.Count == 0;
+		if (half && rooms.Values.Any(x => Hit(x, want)))
 		{
 			// the rest keep their arrangement, squeezed into the other half
 			float l = rooms.Values.Min(r => r.Left), t = rooms.Values.Min(r => r.Top), rr = rooms.Values.Max(r => r.Right), b = rooms.Values.Max(r => r.Bottom);
@@ -5556,7 +5597,7 @@ internal class Landing
 		else foreach (Stack s in zones)
 		{
 			RectangleF r = rooms[s];
-			if (RectangleF.Intersect(r, want).Width < 0.3f || RectangleF.Intersect(r, want).Height < 0.3f) continue;
+			if (!Hit(r, want)) continue;
 			var cuts = new[]
 			{
 				RectangleF.FromLTRB(r.Left, r.Top, Math.Min(r.Right, want.Left), r.Bottom),
@@ -5564,13 +5605,16 @@ internal class Landing
 				RectangleF.FromLTRB(r.Left, r.Top, r.Right, Math.Min(r.Bottom, want.Top)),
 				RectangleF.FromLTRB(r.Left, Math.Max(r.Top, want.Bottom), r.Right, r.Bottom)
 			}.Where(c => c.Width >= Small && c.Height >= Small).OrderByDescending(c => (int)(c.Width * c.Height)).ToList();
-			if (cuts.Count > 0) rooms[s] = cuts[0]; else pushed.Add(s);
+			RectangleF left = old == null ? RectangleF.Empty : old.Full ? old.Fine : old.Room;   // what the dragged app leaves empty
+			if (cuts.Count > 0 && left.Width * left.Height > cuts[0].Width * cuts[0].Height + 1 && !Hit(left, want) && zones.Count(z => Hit(rooms[z], want)) == 1) rooms[s] = left;
+			else if (cuts.Count > 0) rooms[s] = cuts[0];
+			else pushed.Add(s);
 		}
 		if (pushed.Count == 1 && old != null) rooms[pushed[0]] = old.Full ? old.Fine : old.Room;   // they trade places
 		else land.Folded.AddRange(pushed);
-		// Whoever gets the empty room: the others first, so the dragged one stays the size it was dropped at
+		// The others take the empty room they can reach. The dragged one stays the size it was dropped at.
 		var list = zones.Where(s => !land.Folded.Contains(s)).ToList();
-		var all = Tiles.Fill(list.Select(s => rooms[s]).Concat(new[] { want }).ToList());
+		var all = Tiles.Fill(list.Select(s => rooms[s]).Concat(new[] { want }).ToList(), list.Select(s => s.Exact && Same(rooms[s], s.Fine)).Concat(new[] { true }).ToList());
 		for (int i = 0; i < list.Count; i++) land.Others.Add(new KeyValuePair<Stack, RectangleF>(list[i], all[i]));
 		land.Spot = all[list.Count];
 		return land;
@@ -5587,6 +5631,8 @@ internal partial class Manager
 	private readonly Timer soon = new Timer { Interval = 30 };
 
 	private readonly Timer lift = new Timer { Interval = 20 };
+
+	private readonly Timer near = new Timer { Interval = 20 };
 
 	private readonly Timer watch = new Timer { Interval = 15 };
 
@@ -5611,7 +5657,9 @@ internal partial class Manager
 		freeKey = new HotkeyWindow(delegate { }, delegate { }, delegate { }, delegate { }, delegate { });
 		Stack.Placed = delegate { soon.Stop(); soon.Start(); };
 		soon.Tick += delegate { soon.Stop(); ShowGrips(); };
-		lift.Tick += delegate { lift.Stop(); Lift(); };
+		lift.Tick += delegate { if (Native.MouseDown()) return; lift.Stop(); Lift(); };   // as soon as the click is over
+		near.Tick += delegate { Near(); };
+		near.Start();
 		watch.Tick += delegate { WatchDrag(); };
 		onMove = delegate(IntPtr hk, uint ev, IntPtr h, int obj, int child, uint thread, uint time)
 		{
@@ -5635,6 +5683,7 @@ internal partial class Manager
 	private void EndTiles()
 	{
 		StopTiles();
+		near.Stop();
 		WindowsSnap(true);
 		Native.UnhookWinEvent(moveHook);
 		FreeKeyOn(false);
@@ -5765,7 +5814,7 @@ internal partial class Manager
 			if (s.Strip == null || !s.Strip.Visible || s.Now == null || s.Now.Front == null || !s.Now.Front.IsOpen || s.Mon == null) continue;
 			IntPtr front = s.Now.Front.Hwnd;
 			if (Native.CoversMonitor(front)) { Native.SetWindowPos(s.Strip.Handle, front, 0, 0, 0, 0, 0x213u); continue; }   // a full-screen video
-			Tiles.Over(s.Strip, Tiles.OpenOn(cfg, s.Mon), new[] { front });
+			Tiles.Over(s.Strip, Tiles.OpenOn(cfg, s.Mon), new[] { front }, false);
 		}
 		foreach (Grip g in grips) if (g.Visible) g.Lift(cfg);
 		// The keyboard always belongs to an app, never to a line or the tabs
@@ -5778,6 +5827,32 @@ internal partial class Manager
 			return top == IntPtr.Zero;
 		}, IntPtr.Zero);
 		if (top != IntPtr.Zero) Native.Focus(top);
+	}
+
+	// The mouse is on a line or the tabs, but an app is in front of them: bring them up right now.
+	private void Near()
+	{
+		if (paused || cfg == null || Native.MouseDown()) return;
+		Point p = Cursor.Position;
+		foreach (Grip g in grips)
+		{
+			if (!g.Visible || !g.Close(p)) continue;
+			IntPtr top = Native.TopAt(p);
+			if (top == g.Handle) { g.Feel(p); return; }
+			if (!apps.Any(a => !a.Free && (a.Hwnd == top || a.Windows.Contains(top)))) return;   // some other window is really there
+			if (g.Bounds.Contains(p)) g.Lift(cfg);
+			else if (g.Reach(p)) g.Lift(cfg);
+			else return;
+			if (Native.TopAt(p) == g.Handle) g.Feel(p);
+			return;
+		}
+		foreach (Stack s in cfg.Stacks)
+		{
+			if (s.Strip == null || !s.Strip.Visible || !s.Strip.Bounds.Contains(p)) continue;
+			IntPtr top = Native.TopAt(p);
+			if (top != s.Strip.Handle && apps.Any(a => !a.Free && (a.Hwnd == top || a.Windows.Contains(top))) && !Native.CoversMonitor(top)) Lift();
+			return;
+		}
 	}
 
 	private void ShowGrips()
@@ -5927,6 +6002,7 @@ internal partial class Manager
 	{
 		RectangleF f = a.Fine; a.Fine = b.Fine; b.Fine = f;
 		bool r = a.Right; a.Right = b.Right; b.Right = r;
+		r = a.Exact; a.Exact = b.Exact; b.Exact = r;
 		kept[Showing()] = cfg.ToText();
 		a.Arrange();
 		b.Arrange();
@@ -5996,11 +6072,13 @@ internal partial class Manager
 		watch.Start();
 	}
 
+	private bool Inside() { return Rectangle.Inflate(from, -18, -18).Contains(grabbed); }
+
 	private void WatchDrag()
 	{
 		if (dragged == null) { watch.Stop(); return; }
 		Rectangle r = Native.RectOf(dragged.Hwnd);
-		if (kind == 0 && r != from) kind = r.Size == from.Size ? 1 : 2;
+		if (kind == 0 && r != from) kind = r.Size == from.Size || Inside() ? 1 : 2;
 		if (kind != 1) return;
 		Point p = Cursor.Position;
 		loose = Native.ShiftDown();
@@ -6010,7 +6088,7 @@ internal partial class Manager
 			box.Say("Let go to leave it here", Mon.All().FirstOrDefault(x => x.Bounds.Contains(p)) ?? Mon.All()[0]);
 			return;
 		}
-		if (landing == null && Math.Abs(p.X - grabbed.X) + Math.Abs(p.Y - grabbed.Y) < 60) return;
+		if (landing == null && Math.Abs(p.X - grabbed.X) + Math.Abs(p.Y - grabbed.Y) < 24) return;
 		landing = Find(p);
 		if (landing == null) box.Hide(); else box.Over(landing.Pixels, landing.Name, dragged.Color);
 	}
@@ -6028,7 +6106,7 @@ internal partial class Manager
 		dragged = null;
 		box.Hide();
 		if (a == null || paused || !Native.IsWindow(a.Hwnd)) return;
-		if (kind == 0 && Native.RectOf(a.Hwnd) != from) kind = Native.RectOf(a.Hwnd).Size == from.Size ? 1 : 2;
+		if (kind == 0 && Native.RectOf(a.Hwnd) != from) kind = Native.RectOf(a.Hwnd).Size == from.Size || Inside() ? 1 : 2;
 		if (kind == 1)
 		{
 			if (loose || Native.ShiftDown())
@@ -6091,8 +6169,9 @@ internal partial class Manager
 		{
 			foreach (Stack s in cfg.Stacks.ToArray()) if (s.Mon != null && s.Mon.DeviceName == to.Mon.DeviceName) s.Full = false;
 			home.Fine = to.Spot;
+			home.Exact = to.Exact;
 			home.Right = to.Spot.Left + to.Spot.Width / 2 > 50.5f;
-			foreach (var o in to.Others) { o.Key.Fine = o.Value; if (o.Value.Width < 99) o.Key.Right = o.Value.Left + o.Value.Width / 2 > 50.5f; }
+			foreach (var o in to.Others) { if (!Landing.Same(o.Key.Fine, o.Value)) o.Key.Exact = false; o.Key.Fine = o.Value; if (o.Value.Width < 99) o.Key.Right = o.Value.Left + o.Value.Width / 2 > 50.5f; }
 			foreach (Stack s in to.Folded) Fold(s, home);
 			foreach (Stack s in cfg.Stacks.Where(x => x != home && x.Mon != null && x.Mon.DeviceName == to.Mon.DeviceName && x.Open().Count == 0).ToList()) Fold(s, to.Others.Count > 0 ? to.Others[0].Key : home);
 		}
@@ -6198,8 +6277,8 @@ internal class Grip : Ghost
 		fade.Tick += delegate
 		{
 			bool on = hot || down;
-			if ((DateTime.UtcNow - since).TotalMilliseconds < (on ? 40 : 120)) return;   // passing over it doesn't make it blink
-			Opacity = on ? Math.Min(1, Opacity + 0.2) : Math.Max(Gone, Opacity - 0.12);
+			if (!on && (DateTime.UtcNow - since).TotalMilliseconds < 80) return;
+			Opacity = on ? Math.Min(1, Opacity + 0.35) : Math.Max(Gone, Opacity - 0.2);
 			if (on ? Opacity >= 1 : Opacity <= Gone) fade.Stop();
 		};
 	}
@@ -6227,7 +6306,7 @@ internal class Grip : Ghost
 	{
 		if (line == null || down) return;
 		var fronts = line.Both.Where(s => s.Now != null && s.Now.Front != null && s.Now.Front.IsOpen).Select(s => s.Now.Front.Hwnd).ToList();
-		if (fronts.Count > 0) Tiles.Over(this, Tiles.OpenOn(cfg, line.Mon), fronts);
+		if (fronts.Count > 0) Tiles.Over(this, Tiles.OpenOn(cfg, line.Mon), fronts, true);
 	}
 
 	private void Heat(bool on)
@@ -6235,8 +6314,25 @@ internal class Grip : Ghost
 		if (hot == on) return;
 		hot = on;
 		since = DateTime.UtcNow;
+		if (on) Opacity = Math.Max(Opacity, 0.4);   // shows at once, the fade is only the rest
 		fade.Start();
 		Invalidate();
+		if (!on && line != null && Bounds != line.Bar) Put(line);   // it had reached out to the mouse
+	}
+
+	public bool Close(Point p) { return !down && Rectangle.Inflate(Bounds, 9, 9).Contains(p); }
+
+	public void Feel(Point p) { if (Bounds.Contains(p)) Heat(true); }
+
+	// Some apps show their own resize arrow a little further in. The line stretches to the mouse there.
+	public bool Reach(Point p)
+	{
+		if (line == null || !Native.Arrows(line.Upright)) return false;
+		Rectangle b = line.Bar;
+		if (line.Upright ? p.Y < b.Top || p.Y >= b.Bottom : p.X < b.Left || p.X >= b.Right) return false;
+		Rectangle r = line.Upright ? Rectangle.FromLTRB(Math.Min(b.Left, p.X - 3), b.Top, Math.Max(b.Right, p.X + 4), b.Bottom) : Rectangle.FromLTRB(b.Left, Math.Min(b.Top, p.Y - 3), b.Right, Math.Max(b.Bottom, p.Y + 4));
+		Native.SetWindowPos(Handle, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, 0x214u);
+		return true;
 	}
 
 	protected override void Dispose(bool all)
