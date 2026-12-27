@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 2.8: an app that had a monitor to itself (Brave in Day) is no longer mistaken for a full-screen video, so it moves with the next layout.
 // 2.7: the Stream Deck app keys come through here, and the app they bring up gets a short colored outline.
 // 2.6: Alt+1, 2, 3... follow the tabs you can see, counting up from the bottom of each strip. Any other shortcut stays as set.
 // 2.5: wood panels wait behind an open game, so nobody sees the desktop when it closes.
@@ -27,7 +28,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.7.0.0")]
+[assembly: AssemblyVersion("2.8.0.0")]
 
 internal static class Program
 {
@@ -4843,7 +4844,10 @@ internal static class Native
 		{
 			return false;
 		}
-		return (!IsZoomed(h) || (GetWindowLong(h, -16) & 0xC40000) == 0) && r.Rect.Contains(Mon.Of(r.Rect).Bounds);
+		// A window with a title bar and a frame is never full screen. Its invisible border hangs over the edge of the screen,
+		// so an app alone on a monitor looked like a full-screen video and got left where it was.
+		int frame = GetWindowLong(h, -16) & 0xC40000;
+		return frame != 0xC40000 && (!IsZoomed(h) || frame == 0) && r.Rect.Contains(Mon.Of(r.Rect).Bounds);
 	}
 
 	public static void Place(IntPtr h, Rectangle r, IntPtr after)
