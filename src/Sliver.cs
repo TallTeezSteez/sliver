@@ -2,6 +2,8 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 3.1: a new logo, a light theme, the line between apps shows only when the mouse is on it, apps touch, the tabs sit in front of the apps' resize edges,
+//      and the settings window is three pages (Layouts with a picture of the screens, Shortcuts, General). The Stream Deck has its own fixed shortcuts.
 // 3.0: drag the line between two apps, drag an app to an edge, a corner or onto another zone, full screen and back with one key,
 //      swap places, step through sizes, let go of every window. Sizes are remembered per layout, moves last until the next layout key.
 // 2.8: an app that had a monitor to itself (Brave in Day) is no longer mistaken for a full-screen video, so it moves with the next layout.
@@ -30,7 +32,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyVersion("3.1.0.0")]
 
 internal static class Program
 {
@@ -228,7 +230,9 @@ internal class Settings
 	// Same in every layout, kept in Sliver.ini
 	public static string FullKey = "Alt+F", SizeKey = "Alt+S", SwapKey = "Alt+X", FreeKey_ = "Alt+P";
 
-	public static int Gap = 8;
+	public static int Gap = 0;
+
+	public static string Theme = "dark";   // dark, light or windows
 
 	public static Settings Load(string layout, string from = null)
 	{
@@ -344,7 +348,8 @@ internal class Settings
 			else if (text5 == "next size key") SizeKey = text4;
 			else if (text5 == "swap key") SwapKey = text4;
 			else if (text5 == "free key") FreeKey_ = text4;
-			else if (text5 == "gap" && int.TryParse(text4, out result)) Gap = Math.Max(4, Math.Min(40, result));
+			else if (text5 == "gap" && int.TryParse(text4, out result)) Gap = Math.Max(0, Math.Min(40, result));
+			else if (text5 == "theme") Theme = text4 == "light" || text4 == "windows" ? text4 : "dark";
 			else if (text5 == "use taskbar space")
 			{
 				settings2.UseTaskbar = (text4.ToLowerInvariant() == "yes");
@@ -441,6 +446,7 @@ internal class Settings
 			stringBuilder.AppendLine("swap key = " + SwapKey);
 			stringBuilder.AppendLine("free key = " + FreeKey_);
 			stringBuilder.AppendLine("gap = " + Gap);
+			stringBuilder.AppendLine("theme = " + Theme);
 		}
 		return stringBuilder.ToString();
 	}
@@ -450,11 +456,15 @@ internal class Settings
 		File.WriteAllText(File_, ToText());
 		if (Layout == string.Empty) return;
 		// Keep names, hotkeys and colors the same in every layout, and the look in Sliver.ini
+		string[] keys = { FullKey, SizeKey, SwapKey, FreeKey_ };
+		int gap = Gap;
+		string theme = Theme;
 		foreach (string n in Layouts().Concat(new[] { string.Empty }))
 		{
 			if (n == Layout || !File.Exists(FileOf(n))) continue;
 			Settings other = Load(n);
 			string before = other.ToText();
+			FullKey = keys[0]; SizeKey = keys[1]; SwapKey = keys[2]; FreeKey_ = keys[3]; Gap = gap; Theme = theme;
 			foreach (AppDef a in other.Apps)
 			{
 				AppDef mine = Apps.FirstOrDefault(x => x.Matches.SequenceEqual(a.Matches));
@@ -462,7 +472,7 @@ internal class Settings
 				a.Name = mine.Name; a.Hotkey = mine.Hotkey; a.Color = mine.Color;
 			}
 			other.TabWidth = TabWidth; other.UseTaskbar = UseTaskbar;
-			if (other.ToText() != before) File.WriteAllText(other.File_, other.ToText());
+			if (other.ToText() != (n == string.Empty ? File.ReadAllText(other.File_) : before)) File.WriteAllText(other.File_, other.ToText());
 		}
 	}
 
@@ -737,8 +747,9 @@ internal class Stack
 			Arrange();
 			return;
 		}
-		Native.SetWindowPos(Now.Front.Hwnd, new IntPtr(-1), 0, 0, 0, 0, 19u);
-		Native.SetWindowPos(Now.Front.Hwnd, new IntPtr(-2), 0, 0, 0, 0, 19u);
+		IntPtr front = Now.Front.Hwnd;
+		Native.SetWindowPos(front, new IntPtr(-1), 0, 0, 0, 0, 19u);
+		Native.SetWindowPos(front, new IntPtr(-2), 0, 0, 0, 0, 19u);
 		Arrange();
 	}
 
@@ -747,10 +758,12 @@ internal class Stack
 		List<IntPtr> mine = (from a in Open()
 			select a.Hwnd).ToList();
 		List<IntPtr> above = new List<IntPtr>();
+		if (Now == null || Now.Front == null) return above;
+		IntPtr front = Now.Front.Hwnd;
 		bool reached = false;
 		Native.EnumWindows(delegate(IntPtr h, IntPtr l)
 		{
-			if (h == Now.Front.Hwnd)
+			if (h == front)
 			{
 				reached = true;
 			}
@@ -796,12 +809,15 @@ internal class Stack
 		{
 			r.Height--;
 		}
-		IntPtr hwnd = Now.Front.Hwnd;
+		Space now = Now;
+		AppDef first = Now.Front;
+		IntPtr hwnd = first.Hwnd;
 		Native.Place(hwnd, r, IntPtr.Zero);
+		if (Now != now || now.Front != first) return;   // it moved on while the window was being placed. The next look finishes it
 		List<IntPtr> list = InTheWay();
 		foreach (AppDef item in Open())
 		{
-			if (item != Now.Front)
+			if (item != first)
 			{
 				Native.Place(item.Hwnd, r, (!list.Contains(item.Hwnd)) ? IntPtr.Zero : hwnd);
 			}
@@ -949,6 +965,7 @@ internal partial class Manager : ApplicationContext
 			}
 		};
 		SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
+		SystemEvents.UserPreferenceChanged += OnLookChanged;
 		Settings.Log("Started. Monitors: " + string.Join("; ", (from s in Mon.All()
 			select s.DeviceName + " " + s.Bounds).ToArray()) + ". Stacks: " + string.Join("; ", cfg.Stacks.Select((Stack s) => ((s.Mon != null) ? s.Mon.DeviceName : "no monitor") + " " + string.Join(", ", (from a in s.Open()
 			select a.Name).ToArray())).ToArray()));
@@ -958,10 +975,25 @@ internal partial class Manager : ApplicationContext
 		}
 	}
 
+	// Windows went dark or light
+	private void OnLookChanged(object o, UserPreferenceChangedEventArgs e)
+	{
+		if (e.Category != UserPreferenceCategory.General || Settings.Theme != "windows" || Gfx.Light == Gfx.WindowsIsLight) return;
+		Gfx.Use(Settings.Theme);
+		Restyle();
+		if (window != null && !window.IsDisposed) window.ThemeChanged();
+	}
+
+	public void Restyle()
+	{
+		if (cfg != null) foreach (Stack s in cfg.Stacks.ToArray()) if (s.Strip != null) s.Strip.Invalidate();
+		foreach (Grip g in grips) g.Invalidate();
+	}
+
 	private void OnDisplayChanged(object o, EventArgs e)
 	{
 		cfg.AssignScreens();
-		foreach (Stack stack in cfg.Stacks)
+		foreach (Stack stack in cfg.Stacks.ToArray())
 		{
 			stack.Forget();
 		}
@@ -974,7 +1006,7 @@ internal partial class Manager : ApplicationContext
 		waiting.Clear();
 		if (cfg != null)
 		{
-			foreach (Stack stack in cfg.Stacks)
+			foreach (Stack stack in cfg.Stacks.ToArray())
 			{
 				stack.Dispose();
 			}
@@ -982,9 +1014,10 @@ internal partial class Manager : ApplicationContext
 		string moved;
 		cfg = Settings.Load(Showing(), kept.TryGetValue(Showing(), out moved) ? moved : null);
 		Mon.UseTaskbar = cfg.UseTaskbar;
+		Gfx.Use(Settings.Theme);
 		cfg.AssignScreens();
 		apps = cfg.Apps.Where((AppDef a) => a.On).ToList();
-		foreach (Stack stack2 in cfg.Stacks)
+		foreach (Stack stack2 in cfg.Stacks.ToArray())
 		{
 			stack2.TabWidth = cfg.TabWidth;
 			stack2.Strip = new Strip(stack2, Activate, Show);
@@ -997,7 +1030,7 @@ internal partial class Manager : ApplicationContext
 		if (!paused && !gameUp)
 		{
 			Scan();
-			foreach (Stack stack3 in cfg.Stacks)
+			foreach (Stack stack3 in cfg.Stacks.ToArray())
 			{
 				if (stack3.Changed)
 				{
@@ -1088,9 +1121,9 @@ internal partial class Manager : ApplicationContext
 		if (paused) TogglePause();
 		LoadSettings();
 		Scan();
-		foreach (Stack s in cfg.Stacks) s.Begin();
-		foreach (Stack s in cfg.Stacks) s.Arrange();   // also with a game in front: nothing here takes the focus
-		foreach (Stack s in cfg.Stacks) s.Raise();
+		foreach (Stack s in cfg.Stacks.ToArray()) s.Begin();
+		foreach (Stack s in cfg.Stacks.ToArray()) s.Arrange();   // also with a game in front: nothing here takes the focus
+		foreach (Stack s in cfg.Stacks.ToArray()) s.Raise();
 		// If the app you were in is now behind another tab, move the focus to that tab, or it would jump back up.
 		IntPtr fg = Native.GetForegroundWindow();
 		AppDef mine = apps.FirstOrDefault(a => a.Hwnd != IntPtr.Zero && a.Hwnd == fg);
@@ -1122,6 +1155,7 @@ internal partial class Manager : ApplicationContext
 	private void Tick()
 	{
 		if (cfg != null) WatchGame();
+		if (!gameUp && !Native.MouseDown()) Lift();
 		UpdateGameState();
 		if (!paused && !gameUp && !mouseUp.Enabled)
 		{
@@ -1136,7 +1170,7 @@ internal partial class Manager : ApplicationContext
 			{
 				cfg.AssignScreens();
 				Scan();
-				foreach (Stack stack in cfg.Stacks)
+				foreach (Stack stack in cfg.Stacks.ToArray())
 				{
 					if (stack.Changed || (!Native.MouseDown() && stack.Strayed))
 					{
@@ -1149,6 +1183,8 @@ internal partial class Manager : ApplicationContext
 
 	private void ForegroundChanged()
 	{
+		lift.Stop();
+		lift.Start();
 		if (borrowed != null) WatchGame();   // the focus moves the moment a game closes, so there's no need to wait for the next look
 		UpdateGameState();
 		if (paused || gameUp)
@@ -1158,7 +1194,7 @@ internal partial class Manager : ApplicationContext
 		Scan();
 		IntPtr fg = Native.GetForegroundWindow();
 		seen = fg;
-		foreach (Stack s in cfg.Stacks) s.Calm();
+		foreach (Stack s in cfg.Stacks.ToArray()) s.Calm();
 		AppDef appDef = apps.FirstOrDefault((AppDef a) => a.Hwnd != IntPtr.Zero && a.Hwnd == fg);
 		if (appDef != null && appDef.Free) return;
 		if (appDef == null)
@@ -1180,7 +1216,7 @@ internal partial class Manager : ApplicationContext
 			appDef.Stack.Now = appDef.Space;
 			Uncover(appDef.Stack);
 		}
-		foreach (Stack stack in cfg.Stacks)
+		foreach (Stack stack in cfg.Stacks.ToArray())
 		{
 			if ((appDef != null && stack == appDef.Stack) || stack.Changed)
 			{
@@ -1325,7 +1361,11 @@ internal partial class Manager : ApplicationContext
 				AddKey(Settings.FullKey, FullOrSplit);
 				AddKey(Settings.SizeKey, NextSize);
 				AddKey(Settings.SwapKey, Swap);
-				AddKey("Ctrl+Alt+Shift+K", KeepKey);   // the Stream Deck's Keep and Reset keys
+				// The Stream Deck's Windows page. Fixed, so changing the shortcuts above never breaks its keys
+				AddKey("Ctrl+Alt+Shift+F", FullOrSplit);
+				AddKey("Ctrl+Alt+Shift+S", NextSize);
+				AddKey("Ctrl+Alt+Shift+X", Swap);
+				AddKey("Ctrl+Alt+Shift+K", KeepKey);
 				AddKey("Ctrl+Alt+Shift+R", ResetKey);
 				foreach (AppDef app2 in apps)
 				{
@@ -1336,7 +1376,7 @@ internal partial class Manager : ApplicationContext
 						Activate(app);
 					});
 				}
-				foreach (Stack stack2 in cfg.Stacks)
+				foreach (Stack stack2 in cfg.Stacks.ToArray())
 				{
 					Stack stack = stack2;
 					AddKey(stack2.Next, delegate
@@ -1450,7 +1490,7 @@ internal partial class Manager : ApplicationContext
 				}
 			}
 		}
-		foreach (Stack stack in cfg.Stacks)
+		foreach (Stack stack in cfg.Stacks.ToArray())
 		{
 			AppDef value;
 			foreach (Space space in stack.Spaces)
@@ -1555,6 +1595,7 @@ internal partial class Manager : ApplicationContext
 	{
 		s.Save();
 		kept.Clear();
+		FreeKeyOn(false);
 		LoadSettings();
 	}
 
@@ -1582,7 +1623,7 @@ internal partial class Manager : ApplicationContext
 		foreach (AppDef a in apps) a.Free = false;
 		curtain.Away();
 		gameChecked = IntPtr.Zero;
-		foreach (Stack stack in cfg.Stacks)
+		foreach (Stack stack in cfg.Stacks.ToArray())
 		{
 			stack.Hide();
 			stack.Forget();
@@ -1607,7 +1648,8 @@ internal partial class Manager : ApplicationContext
 		glow.Dispose();
 		curtain.Dispose();
 		SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
-		foreach (Stack stack in cfg.Stacks)
+		SystemEvents.UserPreferenceChanged -= OnLookChanged;
+		foreach (Stack stack in cfg.Stacks.ToArray())
 		{
 			stack.Hide();
 		}
@@ -1621,39 +1663,7 @@ internal partial class Manager : ApplicationContext
 
 	public static Icon MakeIcon()
 	{
-		using (Bitmap bitmap = new Bitmap(32, 32))
-		{
-			using (Graphics graphics = Graphics.FromImage(bitmap))
-			{
-				graphics.Clear(Color.Transparent);
-				Color[] array = new Color[3]
-				{
-					Color.FromArgb(203, 166, 247),
-					Color.FromArgb(166, 227, 161),
-					Color.FromArgb(250, 179, 135)
-				};
-				int[] array2 = new int[3]
-				{
-					2,
-					9,
-					16
-				};
-				int[] array3 = new int[3]
-				{
-					5,
-					5,
-					14
-				};
-				for (int i = 0; i < 3; i++)
-				{
-					using (SolidBrush brush = new SolidBrush(array[i]))
-					{
-						graphics.FillRectangle(brush, array2[i], 4, array3[i], 24);
-					}
-				}
-			}
-			return Icon.FromHandle(bitmap.GetHicon());
-		}
+		using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.ico")) return new Icon(s, SystemInformation.SmallIconSize);
 	}
 }
 
@@ -1684,7 +1694,7 @@ internal class Strip : Form
 
 	private Item hot;
 
-	private static readonly Color Back = Color.FromArgb(24, 24, 37);
+	private static Color Back { get { return Gfx.Deep; } }
 
 	private static readonly Color Ink = Color.FromArgb(17, 17, 27);
 
@@ -1745,8 +1755,9 @@ internal class Strip : Form
 		{
 			base.Bounds = r;
 			Show();
+			Native.SetWindowPos(base.Handle, below, r.X, r.Y, r.Width, r.Height, 528u);
 		}
-		Native.SetWindowPos(base.Handle, below, r.X, r.Y, r.Width, r.Height, 528u);
+		else Native.SetWindowPos(base.Handle, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, 532u);   // Manager.Lift puts it in front
 		Arrange(r.Size);
 		Invalidate();
 	}
@@ -1901,14 +1912,15 @@ internal class Strip : Form
 				if (item.App != null)
 				{
 					bool flag = item.App == stack.Now.Front;
-					fill = ((!flag) ? Gfx.Mix(Back, item.App.Color, (item != hot) ? 0.2f : 0.45f) : item.App.Color);
-					text = (flag ? Ink : ((item != hot) ? Gfx.Mix(item.App.Color, Color.White, 0.15f) : Color.White));
+					Color tone = Gfx.Tone(item.App.Color, 0.66f);
+					fill = ((!flag) ? Gfx.Mix(Back, tone, (item != hot) ? 0.2f : 0.45f) : tone);
+					text = (flag ? Ink : ((item != hot) ? Gfx.Mix(tone, Gfx.Strong, Gfx.Light ? 0.55f : 0.15f) : Gfx.Strong));
 				}
 				else
 				{
 					bool flag2 = item.Space == stack.Now;
 					fill = (flag2 ? Gfx.Text : ((item != hot) ? Back : Gfx.Line));
-					text = (flag2 ? Ink : ((item != hot) ? Gfx.Dim : Color.White));
+					text = (flag2 ? Back : ((item != hot) ? Gfx.Dim : Gfx.Strong));
 				}
 				Draw(graphics, item, font, fill, text);
 			}
@@ -2581,25 +2593,54 @@ internal class HotkeyWindow : NativeWindow
 
 internal static class Gfx
 {
-	public static readonly Color Base = Hex("#1E1E2E");
+	// Dark is Catppuccin Mocha, light is Latte
+	public static Color Base, Card, Field, Line, Text, Dim, Accent, Good, Bad, Warn;
 
-	public static readonly Color Card = Hex("#292A3D");
+	public static Color Dark;     // behind everything
 
-	public static readonly Color Field = Hex("#1A1A28");
+	public static Color Deep;     // the tab strips and the line
 
-	public static readonly Color Line = Hex("#45475A");
+	public static Color Strong;   // text that has to stand out
 
-	public static readonly Color Text = Hex("#CDD6F4");
+	public static Color On;       // text on the accent color
 
-	public static readonly Color Dim = Hex("#A6ADC8");
+	public static bool Light;
 
-	public static readonly Color Accent = Hex("#89B4FA");
+	static Gfx() { Use("dark"); }
 
-	public static readonly Color Good = Hex("#A6E3A1");
+	public static bool WindowsIsLight
+	{
+		get
+		{
+			try
+			{
+				using (RegistryKey k = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"))
+					return k != null && (k.GetValue("AppsUseLightTheme") ?? "0").ToString() == "1";
+			}
+			catch (Exception) { return false; }
+		}
+	}
 
-	public static readonly Color Bad = Hex("#F38BA8");
+	public static void Use(string theme)
+	{
+		Light = theme == "light" || theme == "windows" && WindowsIsLight;
+		string[] c = Light
+			? new[] { "#EFF1F5", "#FFFFFF", "#F3F4F8", "#BCC0CC", "#3C3F58", "#64677D", "#1E66F5", "#2E7D20", "#D20F39", "#B84A00", "#DCE0E8", "#DCE0E8", "#11111B", "#FFFFFF" }
+			: new[] { "#1E1E2E", "#292A3D", "#1A1A28", "#45475A", "#CDD6F4", "#A6ADC8", "#89B4FA", "#A6E3A1", "#F38BA8", "#FAB387", "#11111B", "#181825", "#FFFFFF", "#11111B" };
+		Base = Hex(c[0]); Card = Hex(c[1]); Field = Hex(c[2]); Line = Hex(c[3]); Text = Hex(c[4]); Dim = Hex(c[5]); Accent = Hex(c[6]);
+		Good = Hex(c[7]); Bad = Hex(c[8]); Warn = Hex(c[9]); Dark = Hex(c[10]); Deep = Hex(c[11]); Strong = Hex(c[12]); On = Hex(c[13]);
+	}
 
-	public static readonly Color Dark = Hex("#11111B");
+	// An app's color. The pastels are too pale on a light background, so there they get deeper.
+	public static Color Tone(Color c, float most = 0.6f)
+	{
+		float h = c.GetHue() / 60f, s = c.GetSaturation(), l = c.GetBrightness();
+		if (!Light || l <= most) return c;
+		l = most;
+		float q = (1 - Math.Abs(2 * l - 1)) * s, x = q * (1 - Math.Abs(h % 2 - 1)), m = l - q / 2;
+		float[] v = h < 1 ? new[] { q, x, 0f } : h < 2 ? new[] { x, q, 0f } : h < 3 ? new[] { 0f, q, x } : h < 4 ? new[] { 0f, x, q } : h < 5 ? new[] { x, 0f, q } : new[] { q, 0f, x };
+		return Color.FromArgb((int)((v[0] + m) * 255), (int)((v[1] + m) * 255), (int)((v[2] + m) * 255));
+	}
 
 	public static readonly Color[] Palette = new Color[14]
 	{
@@ -2782,18 +2823,19 @@ internal class PushButton : Ui
 
 	protected override void Draw(Graphics g)
 	{
-		Color color = (!primary) ? Gfx.Card : Gfx.Accent;
-		Color foreColor = (!primary) ? Gfx.Text : Gfx.Dark;
+		Color rest = Parent is CardPanel ? Gfx.Mix(Gfx.Card, Gfx.Strong, 0.08f) : Gfx.Light ? Gfx.Hex("#DFE2EA") : Gfx.Card;   // so it shows on a card too
+		Color color = (!primary) ? rest : Gfx.Accent;
+		Color foreColor = (!primary) ? Gfx.Text : Gfx.On;
 		if (!base.Enabled)
 		{
-			color = Gfx.Card;
+			color = rest;
 			foreColor = Gfx.Mix(Gfx.Dim, Gfx.Card, 0.5f);
 		}
 		else if (Hot)
 		{
-			color = Gfx.Mix(color, Color.White, (!Down) ? 0.15f : 0.05f);
+			color = Gfx.Mix(color, Gfx.Strong, (!Down) ? 0.15f : 0.05f);
 		}
-		Gfx.Box(g, base.ClientRectangle, 8, color, (!Focused) ? Color.Empty : ((!primary) ? Gfx.Accent : Color.White));
+		Gfx.Box(g, base.ClientRectangle, 8, color, (!Focused) ? Color.Empty : ((!primary) ? Gfx.Accent : Gfx.Strong));
 		TextRenderer.DrawText(g, Text, Font, base.ClientRectangle, foreColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 	}
 }
@@ -2816,7 +2858,7 @@ internal class GlyphButton : Ui
 		{
 			Gfx.Box(g, base.ClientRectangle, 6, Gfx.Line, (!Focused) ? Color.Empty : Gfx.Accent);
 		}
-		Color color = (!base.Enabled) ? Gfx.Line : ((!Hot) ? Gfx.Dim : ((kind != 'x') ? Color.White : Gfx.Bad));
+		Color color = (!base.Enabled) ? Gfx.Line : ((!Hot) ? Gfx.Dim : ((kind != 'x') ? Gfx.Strong : Gfx.Bad));
 		float num = (float)base.Width / 2f;
 		float num2 = (float)base.Height / 2f;
 		float num3 = Gfx.S(4);
@@ -2880,10 +2922,10 @@ internal class Toggle : Ui
 
 	protected override void Draw(Graphics g)
 	{
-		Gfx.Box(g, base.ClientRectangle, 11, (!on) ? Gfx.Field : Gfx.Accent, Focused ? Color.White : ((!on) ? base.Edge : Color.Empty));
+		Gfx.Box(g, base.ClientRectangle, 11, (!on) ? Gfx.Field : Gfx.Accent, Focused ? Gfx.Strong : ((!on) ? base.Edge : Color.Empty));
 		float num = base.Height - Gfx.S(8);
 		float x = (!on) ? ((float)Gfx.S(4)) : ((float)base.Width - num - (float)Gfx.S(4));
-		using (SolidBrush brush = new SolidBrush((!on) ? Gfx.Dim : Gfx.Dark))
+		using (SolidBrush brush = new SolidBrush((!on) ? Gfx.Dim : Gfx.On))
 		{
 			g.FillEllipse(brush, x, Gfx.S(4), num, num);
 		}
@@ -2918,13 +2960,13 @@ internal class ColorDot : Ui
 	{
 		if (Hot || Focused)
 		{
-			using (Pen pen = new Pen((!Focused) ? Gfx.Dim : Color.White, 1.5f))
+			using (Pen pen = new Pen((!Focused) ? Gfx.Dim : Gfx.Strong, 1.5f))
 			{
 				g.DrawEllipse(pen, 1, 1, base.Width - 3, base.Height - 3);
 			}
 		}
 		int num = Gfx.S(4);
-		using (SolidBrush brush = new SolidBrush(color))
+		using (SolidBrush brush = new SolidBrush(Gfx.Tone(color)))
 		{
 			g.FillEllipse(brush, num, num, base.Width - 2 * num - 1, base.Height - 2 * num - 1);
 		}
@@ -3074,7 +3116,7 @@ internal class KeyBox : Ui
 	{
 		Gfx.Box(g, base.ClientRectangle, 7, Gfx.Field, base.Edge);
 		bool flag = combo == string.Empty && typing == string.Empty;
-		string text = (typing != string.Empty) ? typing : (Focused ? "Press keys" : (AppDef.InOrder(combo) ? "In order" : (!(combo == string.Empty)) ? combo : "None"));
+		string text = (typing != string.Empty) ? typing : (Focused ? "Press keys" : (AppDef.InOrder(combo) ? "Tab number" : (!(combo == string.Empty)) ? combo : "None"));
 		TextRenderer.DrawText(g, text, Font, base.ClientRectangle, (!(typing != string.Empty) && (Focused || flag)) ? Gfx.Dim : Gfx.Text, TextFormatFlags.EndEllipsis | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 	}
 
@@ -3264,7 +3306,7 @@ internal class Slider : Ui
 				}
 			}
 		}
-		using (SolidBrush brush3 = new SolidBrush((!Hot && !Focused && !Down) ? Gfx.Text : Color.White))
+		using (SolidBrush brush3 = new SolidBrush((!Hot && !Focused && !Down) ? (Gfx.Light ? Gfx.Accent : Gfx.Text) : Gfx.Light ? Gfx.Mix(Gfx.Accent, Gfx.Strong, 0.3f) : Color.White))
 		{
 			g.FillEllipse(brush3, num4 - (float)num + 1f, num2 - num + 1, 2 * num - 2, 2 * num - 2);
 		}
@@ -3479,6 +3521,194 @@ internal class CardPanel : Panel
 	}
 }
 
+// One of the pages at the top of the settings window
+internal class NavTab : Ui
+{
+	private readonly bool on;
+
+	public NavTab(string text, bool on)
+	{
+		Text = text;
+		this.on = on;
+		AccessibleRole = AccessibleRole.PageTab;
+		Font = Gfx.Font_(16, true);
+		Size = new Size(TextRenderer.MeasureText(text, Font).Width + Gfx.S(20), Gfx.S(40));
+	}
+
+	protected override void Draw(Graphics g)
+	{
+		TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height - Gfx.S(6)), on ? Gfx.Strong : Hot || Focused ? Gfx.Text : Gfx.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+		if (!on && !Hot) return;
+		using (var b = new SolidBrush(on ? Gfx.Accent : Gfx.Line))
+		using (GraphicsPath p = Gfx.Round(new RectangleF(Gfx.S(6), Height - Gfx.S(5), Width - Gfx.S(12), Gfx.S(3)), Gfx.S(1))) g.FillPath(b, p);
+	}
+}
+
+// The screens the way they stand on the desk, with the apps in them
+internal class MonitorMap : Control
+{
+	private readonly Settings cfg;
+
+	private readonly Stack chosen;
+
+	private Stack hot;
+
+	private Mon hotEmpty;
+
+	private Mon lineMon;
+
+	private bool lineUp, dragging;
+
+	private float lineAt;
+
+	public event Action<Stack> Picked;
+
+	public event Action<Mon> Empty;
+
+	public event Action Resized;
+
+	public event Action Dropped;
+
+	public MonitorMap(Settings cfg, Stack chosen)
+	{
+		this.cfg = cfg;
+		this.chosen = chosen;
+		SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+		Font = Gfx.Font_(13, true);
+	}
+
+	private Dictionary<Mon, RectangleF> Screens()
+	{
+		Mon[] all = Mon.All();
+		Rectangle u = all.Select(m => m.Bounds).Aggregate(Rectangle.Union);
+		float k = Math.Min((Width - Gfx.S(8)) / (float)u.Width, (Height - Gfx.S(8)) / (float)u.Height), dx = (Width - u.Width * k) / 2, dy = (Height - u.Height * k) / 2;
+		return all.ToDictionary(m => m, m => RectangleF.Inflate(new RectangleF(dx + (m.Bounds.X - u.X) * k, dy + (m.Bounds.Y - u.Y) * k, m.Bounds.Width * k, m.Bounds.Height * k), -Gfx.S(3), -Gfx.S(3)));
+	}
+
+	private List<Stack> On(Mon m) { return cfg.Stacks.Where(s => s.Mon != null && s.Mon.DeviceName == m.DeviceName).ToList(); }
+
+	private static RectangleF Spot(RectangleF screen, RectangleF f)
+	{
+		RectangleF i = RectangleF.Inflate(screen, -Gfx.S(4), -Gfx.S(4));
+		return RectangleF.Inflate(new RectangleF(i.X + i.Width * f.X / 100, i.Y + i.Height * f.Y / 100, i.Width * f.Width / 100, i.Height * f.Height / 100), -Gfx.S(2), -Gfx.S(2));
+	}
+
+	private void Find(Point p)
+	{
+		hot = null;
+		hotEmpty = null;
+		lineMon = null;
+		foreach (var s in Screens())
+		{
+			if (!s.Value.Contains(p)) continue;
+			List<Stack> there = On(s.Key);
+			if (there.Count == 0) { hotEmpty = s.Key; break; }
+			RectangleF i = RectangleF.Inflate(s.Value, -Gfx.S(4), -Gfx.S(4));
+			float x = (p.X - i.X) * 100 / i.Width, y = (p.Y - i.Y) * 100 / i.Height, nx = Gfx.S(6) * 100f / i.Width, ny = Gfx.S(6) * 100f / i.Height;
+			foreach (Stack a in there)
+			{
+				if (a.Fine.Right < 99 && Math.Abs(a.Fine.Right - x) < nx && y >= a.Fine.Top && y <= a.Fine.Bottom && there.Any(b => Tiles.Same(b.Fine.Left, a.Fine.Right))) { lineMon = s.Key; lineUp = true; lineAt = a.Fine.Right; }
+				else if (a.Fine.Bottom < 99 && Math.Abs(a.Fine.Bottom - y) < ny && x >= a.Fine.Left && x <= a.Fine.Right && there.Any(b => Tiles.Same(b.Fine.Top, a.Fine.Bottom))) { lineMon = s.Key; lineUp = false; lineAt = a.Fine.Bottom; }
+			}
+			if (lineMon == null) hot = there.FirstOrDefault(a => a.Fine.Contains(x, y));
+			break;
+		}
+		Cursor = lineMon != null ? (lineUp ? Cursors.SizeWE : Cursors.SizeNS) : hot != null || hotEmpty != null ? Cursors.Hand : Cursors.Default;
+	}
+
+	protected override void OnMouseMove(MouseEventArgs e)
+	{
+		base.OnMouseMove(e);
+		if (!dragging) { Find(e.Location); Invalidate(); return; }
+		RectangleF i = RectangleF.Inflate(Screens().First(s => s.Key.DeviceName == lineMon.DeviceName).Value, -Gfx.S(4), -Gfx.S(4));
+		float to = lineUp ? (e.X - i.X) * 100 / i.Width : (e.Y - i.Y) * 100 / i.Height;
+		float stop = Tiles.Stops.OrderBy(s => Math.Abs(s - to)).First();
+		if (Math.Abs(stop - to) < 2.5f) to = stop; else to = (float)Math.Round(to);
+		List<Stack> there = On(lineMon);
+		var before = there.Where(s => Tiles.Same(lineUp ? s.Fine.Right : s.Fine.Bottom, lineAt)).ToList();
+		var after = there.Where(s => Tiles.Same(lineUp ? s.Fine.Left : s.Fine.Top, lineAt)).ToList();
+		if (before.Count == 0 || after.Count == 0) return;
+		to = Math.Max(before.Max(s => lineUp ? s.Fine.Left : s.Fine.Top) + 15, Math.Min(after.Min(s => lineUp ? s.Fine.Right : s.Fine.Bottom) - 15, to));
+		if (Math.Abs(to - lineAt) < 0.05f) return;
+		foreach (Stack s in before) s.Fine = lineUp ? RectangleF.FromLTRB(s.Fine.Left, s.Fine.Top, to, s.Fine.Bottom) : RectangleF.FromLTRB(s.Fine.Left, s.Fine.Top, s.Fine.Right, to);
+		foreach (Stack s in after) s.Fine = lineUp ? RectangleF.FromLTRB(to, s.Fine.Top, s.Fine.Right, s.Fine.Bottom) : RectangleF.FromLTRB(s.Fine.Left, to, s.Fine.Right, s.Fine.Bottom);
+		lineAt = to;
+		Invalidate();
+		if (Resized != null) Resized();
+	}
+
+	protected override void OnMouseDown(MouseEventArgs e)
+	{
+		base.OnMouseDown(e);
+		if (e.Button != MouseButtons.Left) return;
+		Find(e.Location);
+		dragging = lineMon != null;
+	}
+
+	protected override void OnMouseUp(MouseEventArgs e)
+	{
+		base.OnMouseUp(e);
+		if (dragging)
+		{
+			dragging = false;
+			Find(e.Location);
+			Invalidate();
+			if (Dropped != null) Dropped();
+			return;
+		}
+		if (e.Button != MouseButtons.Left) return;
+		Find(e.Location);
+		if (hot != null && Picked != null) Picked(hot);
+		else if (hotEmpty != null && Empty != null) Empty(hotEmpty);
+	}
+
+	protected override void OnMouseLeave(EventArgs e)
+	{
+		base.OnMouseLeave(e);
+		if (dragging) return;
+		hot = null;
+		hotEmpty = null;
+		lineMon = null;
+		Invalidate();
+	}
+
+	protected override void OnPaint(PaintEventArgs e)
+	{
+		Graphics g = e.Graphics;
+		g.Clear(Gfx.Base);
+		g.SmoothingMode = SmoothingMode.AntiAlias;
+		using (Font small = Gfx.Font_(11, false))
+		foreach (var s in Screens())
+		{
+			Gfx.Box(g, Rectangle.Round(s.Value), 7, Gfx.Dark, Gfx.Line);
+			List<Stack> there = On(s.Key);
+			if (there.Count == 0)
+			{
+				bool lit = hotEmpty != null && hotEmpty.DeviceName == s.Key.DeviceName;
+				TextRenderer.DrawText(g, lit ? "Click to use this screen" : "Free", small, Rectangle.Round(s.Value), lit ? Gfx.Text : Gfx.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+				continue;
+			}
+			foreach (Stack z in there)
+			{
+				Rectangle r = Rectangle.Round(Spot(s.Value, z.Fine));
+				AppDef[] apps = z.Apps.Where(a => a.On).ToArray();
+				Color c = apps.Length > 0 ? Gfx.Tone(apps[0].Color) : Gfx.Dim;
+				Gfx.Box(g, r, 5, Gfx.Mix(Gfx.Base, c, z == chosen ? 0.34f : z == hot ? 0.24f : 0.13f), z == chosen ? c : Gfx.Mix(Gfx.Base, c, 0.45f));
+				if (z == chosen) using (GraphicsPath p = Gfx.Round(new RectangleF(r.X + 1.5f, r.Y + 1.5f, r.Width - 3, r.Height - 3), Gfx.S(5))) using (Pen pen = new Pen(c, Gfx.S(2))) g.DrawPath(pen, p);
+				int row = Gfx.S(18), lines = Math.Min(Math.Max(1, apps.Length), Math.Max(1, (r.Height - Gfx.S(6)) / row)), y = r.Y + (r.Height - lines * row) / 2;
+				if (apps.Length == 0) TextRenderer.DrawText(g, "Empty", small, r, Gfx.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+				for (int i = 0; i < Math.Min(lines, apps.Length); i++)
+				{
+					string t = i == lines - 1 && apps.Length > lines ? "+ " + (apps.Length - i) + " more" : apps[i].Name;
+					TextRenderer.DrawText(g, t, i == 0 ? Font : small, new Rectangle(r.X + Gfx.S(3), y + i * row, r.Width - Gfx.S(6), row), i == 0 ? Gfx.Strong : Gfx.Mix(Gfx.Tone(apps[i].Color), Gfx.Text, 0.4f), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+				}
+				if (dragging && lineMon != null && lineMon.DeviceName == s.Key.DeviceName && (Tiles.Same(lineUp ? z.Fine.Right : z.Fine.Bottom, lineAt) || Tiles.Same(lineUp ? z.Fine.Left : z.Fine.Top, lineAt)))
+					TextRenderer.DrawText(g, Tiles.NameOf(lineUp ? z.Fine.Width : z.Fine.Height), small, new Rectangle(r.X, r.Bottom - Gfx.S(18), r.Width, Gfx.S(16)), Gfx.Warn, TextFormatFlags.HorizontalCenter);
+			}
+		}
+	}
+}
+
 internal class SettingsWindow : Form
 {
 	private static readonly string[][] Known;
@@ -3535,7 +3765,7 @@ internal class SettingsWindow : Form
 		save = new PushButton("Save", true);
 		close = new PushButton("Close", false);
 		Text = "Sliver settings";
-		base.Icon = Manager.MakeIcon();
+		using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.ico")) base.Icon = new Icon(s);
 		base.AutoScaleMode = AutoScaleMode.None;
 		BackColor = Gfx.Base;
 		ForeColor = Gfx.Text;
@@ -3597,6 +3827,7 @@ internal class SettingsWindow : Form
 			refresh.Dispose();
 			KeyBox.Listening -= manager.HoldKeys;
 			manager.HoldKeys(false);
+			if (Settings.Theme != xTheme) { Gfx.Use(Settings.Theme); manager.Restyle(); }
 		}
 		base.Dispose(all);
 	}
@@ -3656,6 +3887,7 @@ internal class SettingsWindow : Form
 		draft = Settings.Load(editing ?? (editing = Settings.Current()));
 		saved = draft.ToText();
 		startUp = Manager.StartsWithWindows;
+		ReadExtras();
 		BuildPage();
 		Changed();
 	}
@@ -3676,7 +3908,7 @@ internal class SettingsWindow : Form
 	private void Fit(int most)
 	{
 		int num = S(64);
-		int num2 = S(640);
+		int num2 = S(Wide);
 		int num3 = Math.Min(page.Height + num, most);
 		bool flag = num3 < page.Height + num;
 		base.ClientSize = new Size(num2 + (flag ? SystemInformation.VerticalScrollBarWidth : 0), num3);
@@ -3702,417 +3934,417 @@ internal class SettingsWindow : Form
 		Changed();
 	}
 
+	// Shows a theme right away. It only stays if you save.
+	private void Wear(string theme)
+	{
+		Gfx.Use(theme);
+		manager.Restyle();
+		BackColor = body.BackColor = page.BackColor = status.BackColor = Gfx.Base;
+		ForeColor = Gfx.Text;
+		if (IsHandleCreated)
+		{
+			Native.DarkTitleBar(Handle);
+			Native.DarkScrollBar(body.Handle);
+		}
+		Later();
+		Invalidate(true);
+	}
+
+	public void ThemeChanged() { Wear(xTheme); }
+
+	private int tab;   // 0 layouts, 1 shortcuts, 2 general
+
+	private string xFull, xSize, xSwap, xFree;
+
+	private int xGap;
+
+	private string xTheme;
+
+	private const int Wide = 720;
+
+	private void ReadExtras() { xFull = Settings.FullKey; xSize = Settings.SizeKey; xSwap = Settings.SwapKey; xFree = Settings.FreeKey_; xGap = Settings.Gap; xTheme = Settings.Theme; }
+
+	private bool ExtrasChanged { get { return xFull != Settings.FullKey || xSize != Settings.SizeKey || xSwap != Settings.SwapKey || xFree != Settings.FreeKey_ || xGap != Settings.Gap || xTheme != Settings.Theme; } }
+
 	private void BuildPage()
 	{
 		page.SuspendLayout();
-		Control[] array = page.Controls.Cast<Control>().ToArray();
-		foreach (Control control in array)
-		{
-			control.Dispose();
-		}
+		foreach (Control control in page.Controls.Cast<Control>().ToArray()) control.Dispose();
 		page.Controls.Clear();
 		openLabels.Clear();
 		draft.AssignScreens();
 		shown = Math.Max(0, Math.Min(shown, draft.Stacks.Count - 1));
-		int num = S(24);
-		int num2 = S(592);
-		int num3 = S(20);
-		int num4 = num;
-		List<string> layouts = Settings.Layouts();
-		if (layouts.Count > 0)
+		int left = S(24), wide = S(Wide - 48), y = S(14), x = left;
+		string[] names = { "Layouts", "Shortcuts", "General" };
+		for (int i = 0; i < names.Length; i++)
 		{
-			int wide = (num2 - S(8) * (layouts.Count - 1)) / layouts.Count;
-			foreach (string layout in layouts)
+			int n = i;
+			NavTab t = new NavTab(names[i], i == tab) { Location = new Point(x, y) };
+			t.Click += delegate
 			{
-				string name = layout;
-				PushButton b = new PushButton(Settings.Label(name), name == editing) { Bounds = new Rectangle(num4, num3, wide, S(34)) };
-				b.Click += delegate { Edit(name); };
-				page.Controls.Add(b);
-				num4 += wide + S(8);
-			}
-			num3 += S(50);
-			Put(page, "Zones in this layout", num, num3, num2, 13, false, Gfx.Dim);
-			num3 += S(26);
-			num4 = num;
-		}
-		for (int k = 0; k <= draft.Stacks.Count; k++)
-		{
-			int i = k;
-			bool add = k == draft.Stacks.Count;
-			if (add && k >= 8) break;
-			if (k > 0 && k % 4 == 0) { num4 = num; num3 += S(42); }
-			PushButton b = new PushButton(add ? "+  Zone" : TitleOf(draft.Stacks[k]), k == shown) { Bounds = new Rectangle(num4, num3, S(142), S(34)) };
-			b.Click += delegate
-			{
-				if (add) { AddStack(); return; }
-				shown = i;
+				if (tab == n) return;
+				tab = n;
+				body.AutoScrollPosition = Point.Empty;
 				Later();
 			};
-			page.Controls.Add(b);
-			num4 += S(150);
+			page.Controls.Add(t);
+			x += t.Width + S(8);
 		}
-		num3 = MonitorPage(draft.Stacks[shown], num, num3 + S(50), num2);
-		Put(page, "Look and startup", num, num3, num2, 17, true, Gfx.Text);
-		num3 += S(34);
-		Slider slider = new Slider(10, 40, draft.TabWidth, "Strip width");
-		slider.Changed += delegate(int v)
-		{
-			draft.TabWidth = v;
-			Changed();
-		};
-		Toggle start = new Toggle(startUp, "Start with Windows");
-		start.Changed += delegate
-		{
-			startUp = start.On;
-			Changed();
-		};
-		Toggle bar = new Toggle(draft.UseTaskbar, "Always use the taskbar's space");
-		bar.Changed += delegate
-		{
-			draft.UseTaskbar = bar.On;
-			Changed();
-		};
-		CardPanel cardPanel = new CardPanel();
-		cardPanel.Bounds = new Rectangle(num, num3, num2, S(144));
-		CardPanel cardPanel2 = cardPanel;
-		Option(cardPanel2, "Strip width", slider, 0, 0, num2);
-		Option(cardPanel2, "Always use the taskbar's space", bar, 0, 1, num2);
-		Option(cardPanel2, "Start with Windows", start, 0, 2, num2);
-		page.Controls.Add(cardPanel2);
-		page.Bounds = new Rectangle(0, page.Top, S(640), num3 + cardPanel2.Height + S(12));
+		y += S(58);
+		y = tab == 0 ? LayoutsTab(left, y, wide) : tab == 1 ? ShortcutsTab(left, y, wide) : GeneralTab(left, y, wide);
+		page.Bounds = new Rectangle(0, page.Top, S(Wide), y + S(8));
 		page.ResumeLayout();
 		ShowOpen();
 	}
 
-	private static void Option(Control card, string name, Control c, int x, int row, int wide)
+	// ---- Layouts ----
+
+	private int LayoutsTab(int left, int y, int wide)
 	{
-		int num = S(6) + row * S(44);
-		Put(card, name, x + S(16), num + S(12), wide - S(48) - c.Width, 13, false, Gfx.Text);
-		c.Location = new Point(x + wide - S(16) - c.Width, num + (S(44) - c.Height) / 2);
-		card.Controls.Add(c);
-		c.BringToFront();
-	}
-
-	private static string TitleOf(Stack s)
-	{
-		if (s.Mon == null) return "No monitor";
-		string where = Settings.Describe(s.Mon);
-		return s.Share == Stack.Whole ? where : where.Split(' ')[0] + ", " + NameOf(s.Share).ToLowerInvariant();
-	}
-
-	private static readonly string[] ZoneNames = { "Whole monitor", "Left half", "Right half", "Left 60%", "Right 40%", "Left 40%", "Right 60%", "Left 2/3", "Right 1/3", "Left 1/3", "Right 2/3", "Top half", "Bottom half" };
-
-	private static readonly string[] ZoneShares = { "0 0 100 100", "0 0 50 100", "50 0 50 100", "0 0 60 100", "60 0 40 100", "0 0 40 100", "40 0 60 100", "0 0 67 100", "67 0 33 100", "0 0 33 100", "33 0 67 100", "0 0 100 50", "0 50 100 50" };
-
-	private static string TextOf(Rectangle r) { return r.X + " " + r.Y + " " + r.Width + " " + r.Height; }
-
-	private static string NameOf(Rectangle share)
-	{
-		int i = Array.IndexOf(ZoneShares, TextOf(share));
-		return i < 0 ? share.Width + "% x " + share.Height + "%" : ZoneNames[i];
-	}
-
-	private int MonitorPage(Stack s, int left, int y, int wide)
-	{
-		Mon[] source = (from x in Mon.All()
-			orderby x.Bounds.Left
-			select x).ToArray();
-		string[] values = new string[1]
+		List<string> layouts = Settings.Layouts();
+		if (layouts.Count > 0)
 		{
-			"auto"
-		}.Concat(source.Select((Mon x) => (source.Count(z => z.Role == x.Role) == 1) ? x.Role : x.DeviceName)).ToArray();
-		string[] labels = new string[1]
-		{
-			"Automatic"
-		}.Concat(source.Select(Settings.Describe)).ToArray();
-		Picker picker = new Picker(values, labels, (s.Mon == null || s.Monitor == "auto") ? s.Monitor : (values.Contains(s.Mon.Role) ? s.Mon.Role : s.Mon.DeviceName), "Which monitor");
-		picker.Size = new Size(S(150), S(30));
-		Picker picker2 = picker;
-		picker2.Changed += delegate(string v)
-		{
-			s.Monitor = v;
-			Later();
-		};
-		picker = new Picker(new string[2]
-		{
-			"left",
-			"right"
-		}, new string[2]
-		{
-			"Left edge",
-			"Right edge"
-		}, (!s.Right) ? "left" : "right", "Which side the strip is on");
-		picker.Size = new Size(S(150), S(30));
-		Picker picker3 = picker;
-		picker3.Changed += delegate(string v)
-		{
-			s.Right = (v == "right");
-			Changed();
-		};
-		KeyBox keyBox = new KeyBox(s.Next, "Hotkey for the next app");
-		keyBox.Size = new Size(S(120), S(30));
-		KeyBox keyBox2 = keyBox;
-		keyBox2.Picked += delegate(string k)
-		{
-			s.Next = k;
-			Changed();
-		};
-		keyBox = new KeyBox(s.NextSpace, "Hotkey for the next workspace");
-		keyBox.Size = new Size(S(120), S(30));
-		KeyBox keyBox3 = keyBox;
-		keyBox3.Picked += delegate(string k)
-		{
-			s.NextSpace = k;
-			Changed();
-		};
-		string[] shares = ZoneShares, names = ZoneNames;
-		if (Array.IndexOf(shares, TextOf(s.Share)) < 0)
-		{
-			shares = shares.Concat(new[] { TextOf(s.Share) }).ToArray();
-			names = names.Concat(new[] { NameOf(s.Share) }).ToArray();
-		}
-		Picker part = new Picker(shares, names, TextOf(s.Share), "Which part of the monitor") { Size = new Size(S(150), S(30)) };
-		part.Changed += delegate(string v)
-		{
-			int[] p = v.Split(' ').Select(int.Parse).ToArray();
-			s.Share = new Rectangle(p[0], p[1], p[2], p[3]);
-			Later();
-		};
-		CardPanel cardPanel = new CardPanel();
-		cardPanel.Bounds = new Rectangle(left, y, wide, S(144));
-		CardPanel cardPanel2 = cardPanel;
-		int num = wide / 2;
-		Option(cardPanel2, "Monitor", picker2, 0, 0, num);
-		Option(cardPanel2, "Part of it", part, 0, 1, num);
-		Option(cardPanel2, "Strip side", picker3, 0, 2, num);
-		Option(cardPanel2, "Next app", keyBox2, num, 0, num);
-		Option(cardPanel2, "Next workspace", keyBox3, num, 1, num);
-		page.Controls.Add(cardPanel2);
-		y += cardPanel2.Height + S(20);
-		foreach (Space space in s.Spaces)
-		{
-			y = SpaceSection(space, left, y, wide);
-		}
-		PushButton pushButton = new PushButton("+  Add a workspace", false);
-		pushButton.Bounds = new Rectangle(left, y, S(170), S(34));
-		PushButton pushButton2 = pushButton;
-		pushButton2.Click += delegate
-		{
-			string name = new string[4]
+			int w = (wide - S(8) * (layouts.Count - 1)) / layouts.Count, x = left;
+			foreach (string layout in layouts)
 			{
-				"Work",
-				"Games",
-				"Web",
-				"Music"
-			}.FirstOrDefault((string n) => !s.Spaces.Any((Space w) => w.Name == n)) ?? ("Workspace " + (s.Spaces.Count + 1));
-			s.Spaces.Add(new Space
+				string name = layout;
+				PushButton b = new PushButton(Settings.Label(name) + (name == Settings.Current() ? "  (on now)" : string.Empty), name == editing) { Bounds = new Rectangle(x, y, w, S(36)) };
+				b.Click += delegate { Edit(name); };
+				page.Controls.Add(b);
+				x += w + S(8);
+			}
+			y += S(50);
+		}
+		Put(page, "Click a spot to see its apps. Drag a line to change the sizes.", left, y, wide, 13, false, Gfx.Dim);
+		y += S(28);
+		MonitorMap map = new MonitorMap(draft, draft.Stacks[shown]) { Bounds = new Rectangle(left, y, wide, S(250)) };
+		map.Picked += delegate(Stack s) { shown = draft.Stacks.IndexOf(s); Later(); };
+		map.Empty += AddStack;
+		map.Resized += delegate { Changed(); };
+		map.Dropped += Later;
+		page.Controls.Add(map);
+		y += S(262);
+		List<Stack> lost = draft.Stacks.Where(s => s.Mon == null).ToList();
+		foreach (Stack l in lost)
+		{
+			Stack s = l;
+			PushButton b = new PushButton("Not on a screen right now: " + string.Join(", ", s.Apps.Select(a => a.Name).ToArray()), s == draft.Stacks[shown]) { Bounds = new Rectangle(left, y, wide, S(34)) };
+			b.Click += delegate { shown = draft.Stacks.IndexOf(s); Later(); };
+			page.Controls.Add(b);
+			y += S(42);
+		}
+		y = Spot(draft.Stacks[shown], left, y, wide);
+		if (editing != string.Empty)
+		{
+			Put(page, "This layout", left, y, wide, 17, true, Gfx.Text);
+			y += S(34);
+			List<string> others = layouts.Where(n => n != editing).ToList();
+			Picker game = new Picker(new[] { string.Empty }.Concat(others).ToArray(), new[] { "Stay in " + Settings.Label(editing) }.Concat(others.Select(n => "Switch to " + Settings.Label(n))).ToArray(), draft.WithGame, "When a game opens") { Size = new Size(S(200), S(32)) };
+			game.Changed += delegate(string v) { draft.WithGame = v; Changed(); };
+			PushButton reset = new PushButton("Reset", false) { Size = new Size(S(200), S(32)) };
+			reset.Click += delegate
 			{
-				Name = name,
-				Stack = s
+				if (MessageBox.Show(this, "Put " + Settings.Label(editing) + " back to how it was before you moved things around?", "Sliver", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+				manager.ResetLayout(editing);
+				LoadDraft();
+				Later();
+			};
+			y = Rows(left, y, wide, new[]
+			{
+				new Line_("When a game opens on the main monitor", "Goes back by itself when the game closes", game),
+				new Line_("Start over with " + Settings.Label(editing), "Puts sizes and apps back to how they were", reset)
 			});
-			Later();
-		};
-		page.Controls.Add(pushButton2);
+		}
+		return y;
+	}
+
+	private static string NameOfSpot(Stack s)
+	{
+		if (s.Mon == null) return "No screen";
+		string where = Settings.Describe(s.Mon);
+		return s.Share == Stack.Whole ? where : where + ", " + Place_(s.Fine);
+	}
+
+	private static string Place_(RectangleF r)
+	{
+		string size = Tiles.NameOf(r.Width < 99 ? r.Width : r.Height);
+		string side = r.Width < 99 ? (r.Left < 1 ? "left" : r.Right > 99 ? "right" : "middle") : (r.Top < 1 ? "top" : "bottom");
+		if (r.Width < 99 && r.Height < 99) return (r.Top < 1 ? "top " : "bottom ") + side;
+		return side + " " + size;
+	}
+
+	// One place on a screen: the apps in it, and what you can do with it
+	private int Spot(Stack s, int left, int y, int wide)
+	{
+		Put(page, NameOfSpot(s), left, y, wide - S(364), 17, true, Gfx.Text);
+		int x = left + wide;
 		if (draft.Stacks.Count > 1)
 		{
-			pushButton = new PushButton("Remove this zone", false);
-			pushButton.Bounds = new Rectangle(left + wide - S(170), y, S(170), S(34));
-			PushButton pushButton3 = pushButton;
-			pushButton3.Click += delegate
+			PushButton remove = new PushButton("Remove", false) { Bounds = new Rectangle(x -= S(82), y - S(3), S(82), S(30)) };
+			remove.Click += delegate
 			{
-				if (Sure(s.Apps.Count(), "this zone"))
-				{
-					draft.Stacks.Remove(s);
-					Later();
-				}
+				if (!Sure(s.Apps.Count(), "this spot")) return;
+				Give(s);
+				draft.Stacks.Remove(s);
+				Later();
 			};
-			page.Controls.Add(pushButton3);
+			page.Controls.Add(remove);
 		}
-		return y + S(58);
-	}
-
-	private int SpaceSection(Space w, int left, int y, int wide)
-	{
-		TextBox name = new TextBox
+		if (s.Mon != null)
 		{
-			Text = w.Name,
-			BorderStyle = BorderStyle.None,
-			BackColor = Gfx.Base,
-			ForeColor = Gfx.Text,
-			Font = Gfx.Font_(17, true),
-			MaxLength = 20,
-			AccessibleName = "Workspace name",
-			Bounds = new Rectangle(left + S(2), y, S(260), S(24))
-		};
-		name.TextChanged += delegate
-		{
-			w.Name = name.Text;
-			Changed();
-		};
-		name.Enter += delegate
-		{
-			name.BackColor = Gfx.Field;
-		};
-		name.Leave += delegate
-		{
-			name.BackColor = Gfx.Base;
-		};
-		page.Controls.Add(name);
-		if (w.Stack.Spaces.Count > 1)
-		{
-			GlyphButton glyphButton = new GlyphButton('x', "Remove workspace " + w.Name);
-			glyphButton.Location = new Point(left + wide - S(44), y - S(2));
-			GlyphButton glyphButton2 = glyphButton;
-			glyphButton2.Click += delegate
+			foreach (bool down in new[] { true, false })
 			{
-				if (Sure(w.Apps.Count, "the " + w.Name + " workspace"))
-				{
-					w.Stack.Spaces.Remove(w);
-					Later();
-				}
-			};
-			page.Controls.Add(glyphButton2);
+				bool rows = down;
+				if ((rows ? s.Fine.Height : s.Fine.Width) < 40) continue;
+				PushButton split = new PushButton(rows ? "Split top / bottom" : "Split left / right", false) { Bounds = new Rectangle(x -= S(rows ? 134 : 124) + S(6), y - S(3), S(rows ? 134 : 124), S(30)) };
+				split.Click += delegate { SplitSpot(s, rows); };
+				page.Controls.Add(split);
+			}
 		}
-		y += S(34);
-		foreach (AppDef app in w.Apps)
+		y += S(36);
+		foreach (Space w in s.Spaces)
 		{
-			page.Controls.Add(Row(app, new Rectangle(left, y, wide, S(52))));
-			y += S(57);
-		}
-		if (w.Apps.Count == 0)
-		{
-			Put(page, "Empty for now. Open the apps you want here, then add them.", left, y - S(2), wide, 13, false, Gfx.Dim);
-			y += S(28);
-		}
-		PushButton add = new PushButton("+  Add an app", false)
-		{
-			Bounds = new Rectangle(left, y, S(140), S(34))
-		};
-		add.Click += delegate
-		{
-			AddMenu(add, w);
-		};
-		page.Controls.Add(add);
-		return y + S(54);
-	}
-
-	private bool Sure(int apps, string what)
-	{
-		return apps == 0 || MessageBox.Show(this, "Remove " + what + " and its " + apps + ((apps != 1) ? " apps" : " app") + " from Sliver?\n\nThe apps themselves aren't touched.", "Sliver", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK;
-	}
-
-	private void AddStack()
-	{
-		Mon mon = Mon.All().OrderBy(x => x.Primary ? 1 : 0).FirstOrDefault(x => !draft.Stacks.Any(y => y.Mon != null && y.Mon.DeviceName == x.DeviceName)) ?? draft.Stacks[shown].Mon;
-		if (mon != null)
-		{
-			Stack stack = new Stack();
-			stack.All = draft;
-			stack.Monitor = Mon.All().Count(x => x.Role == mon.Role) == 1 ? mon.Role : mon.DeviceName;
-			if (draft.Stacks.Any(y => y.Mon != null && y.Mon.DeviceName == mon.DeviceName)) stack.Share = new Rectangle(50, 0, 50, 100);
-			stack.Next = draft.FreeKey("Alt+Q", "Alt+W", "Alt+E");
-			stack.NextSpace = draft.FreeKey("Alt+A", "Alt+S", "Alt+D");
-			Stack stack2 = stack;
-			stack2.Spaces.Add(new Space
+			if (s.Spaces.Count > 1) { Put(page, w.Name, left, y, wide, 13, true, Gfx.Dim); y += S(26); }
+			foreach (AppDef app in w.Apps)
 			{
-				Stack = stack2
-			});
-			draft.Stacks.Add(stack2);
-			shown = draft.Stacks.Count - 1;
-			Later();
+				page.Controls.Add(Row(app, new Rectangle(left, y, wide, S(52))));
+				y += S(57);
+			}
+			if (w.Apps.Count == 0)
+			{
+				Put(page, "Nothing here yet. Open the app you want, then add it.", left, y - S(2), wide, 13, false, Gfx.Dim);
+				y += S(28);
+			}
+			Space to = w;
+			PushButton add = new PushButton("+  Add an app", false) { Bounds = new Rectangle(left, y, S(140), S(34)) };
+			add.Click += delegate { AddMenu(add, to); };
+			page.Controls.Add(add);
+			if (s.Apps.Count() > 1)
+			{
+				Picker side = new Picker(new[] { "left", "right" }, new[] { "Tabs on the left", "Tabs on the right" }, s.Right ? "right" : "left", "Which side the tabs are on") { Bounds = new Rectangle(left + wide - S(170), y + S(1), S(170), S(32)) };
+				side.Changed += delegate(string v) { s.Right = v == "right"; Changed(); };
+				page.Controls.Add(side);
+				Put(page, "The top one opens first. The rest are tabs.", left + S(156), y + S(8), S(300), 12, false, Gfx.Dim);
+			}
+			y += S(54);
 		}
+		return y;
+	}
+
+	private void SplitSpot(Stack s, bool rows)
+	{
+		RectangleF f = s.Fine;
+		Stack n = new Stack { All = draft, Mon = s.Mon, Monitor = s.Monitor, NextSpace = string.Empty };
+		if (s.Monitor == "auto" && s.Mon != null) n.Monitor = s.Monitor = s.Mon.Role;
+		n.Spaces.Add(new Space { Stack = n });
+		if (rows) { s.Fine = new RectangleF(f.X, f.Y, f.Width, f.Height / 2); n.Fine = new RectangleF(f.X, f.Y + f.Height / 2, f.Width, f.Height / 2); }
+		else { s.Fine = new RectangleF(f.X, f.Y, f.Width / 2, f.Height); n.Fine = new RectangleF(f.X + f.Width / 2, f.Y, f.Width / 2, f.Height); n.Right = true; }
+		AppDef last = s.Apps.Count() > 1 ? s.Apps.Last() : null;   // so it isn't empty
+		if (last != null) { last.Space.Apps.Remove(last); last.Space = n.Spaces[0]; n.Spaces[0].Apps.Add(last); }
+		draft.Stacks.Insert(draft.Stacks.IndexOf(s) + 1, n);
+		shown = draft.Stacks.IndexOf(n);
+		Later();
+	}
+
+	// The neighbors take over the room of a spot that goes away.
+	private void Give(Stack s)
+	{
+		List<Stack> rest = draft.Stacks.Where(x => x != s && x.Mon != null && s.Mon != null && x.Mon.DeviceName == s.Mon.DeviceName).ToList();
+		List<RectangleF> all = Tiles.Fill(rest.Select(x => x.Fine).ToList());
+		for (int i = 0; i < rest.Count; i++) rest[i].Fine = all[i];
+	}
+
+	private void AddStack(Mon mon)
+	{
+		Stack n = new Stack { All = draft, Mon = mon, Monitor = Mon.All().Count(x => x.Role == mon.Role) == 1 ? mon.Role : mon.DeviceName, NextSpace = string.Empty };
+		n.Spaces.Add(new Space { Stack = n });
+		draft.Stacks.Add(n);
+		shown = draft.Stacks.Count - 1;
+		Later();
 	}
 
 	private Control Row(AppDef a, Rectangle at)
 	{
 		List<Space> spaces = a.Stack.Spaces;
-		bool flag = a.Space == spaces[0] && a.Space.Apps[0] == a;
-		bool flag2 = a.Space == spaces[spaces.Count - 1] && a.Space.Apps[a.Space.Apps.Count - 1] == a;
-		CardPanel cardPanel = new CardPanel();
-		cardPanel.Bounds = at;
-		CardPanel cardPanel2 = cardPanel;
-		int num = at.Height / 2;
+		bool first = a.Space == spaces[0] && a.Space.Apps[0] == a;
+		bool last = a.Space == spaces[spaces.Count - 1] && a.Space.Apps[a.Space.Apps.Count - 1] == a;
+		CardPanel card = new CardPanel { Bounds = at };
+		int mid = at.Height / 2;
 		Toggle on = new Toggle(a.On, a.Name + " on or off");
-		ColorDot colorDot = new ColorDot(a.Color);
-		TextBox field = new TextBox
+		ColorDot dot = new ColorDot(a.Color);
+		TextBox field = new TextBox { Text = a.Name, BorderStyle = BorderStyle.None, BackColor = Gfx.Card, ForeColor = Gfx.Text, Font = Gfx.Font_(14, true), MaxLength = 30, AccessibleName = "Name" };
+		GlyphButton up = new GlyphButton('u', "Move " + a.Name + " up") { Enabled = !first };
+		GlyphButton down = new GlyphButton('d', "Move " + a.Name + " down") { Enabled = !last };
+		GlyphButton gone = new GlyphButton('x', "Remove " + a.Name);
+		on.Location = new Point(S(16), mid - on.Height / 2);
+		dot.Location = new Point(S(68), mid - dot.Height / 2);
+		field.Bounds = new Rectangle(S(106), S(7), S(220), S(20));
+		openLabels[a] = Put(card, string.Empty, S(103), S(28), S(200), 12, false, Gfx.Dim);
+		int x = at.Width - S(16) - gone.Width;
+		gone.Location = new Point(x, mid - gone.Height / 2);
+		down.Location = new Point(x -= S(44), mid - down.Height / 2);
+		up.Location = new Point(x -= S(30), mid - up.Height / 2);
+		List<Stack> others = draft.Stacks.Where(s => s != a.Stack).ToList();
+		PushButton move = new PushButton("Move to...", false) { Bounds = new Rectangle(x - S(116), mid - S(15), S(100), S(30)), Enabled = others.Count > 0 };
+		move.Click += delegate
 		{
-			Text = a.Name,
-			BorderStyle = BorderStyle.None,
-			BackColor = Gfx.Card,
-			ForeColor = Gfx.Text,
-			Font = Gfx.Font_(14, true),
-			MaxLength = 30,
-			AccessibleName = "Name"
+			DarkMenu menu = new DarkMenu { ShowImageMargin = false };
+			foreach (Stack o in others)
+			{
+				Stack to = o;
+				menu.Items.Add(new ToolStripMenuItem(NameOfSpot(to), null, delegate
+				{
+					a.Space.Apps.Remove(a);
+					a.Space = to.Spaces[0];
+					to.Spaces[0].Apps.Add(a);
+					Later();
+				}));
+			}
+			menu.Show(move, 0, move.Height + S(4));
 		};
-		KeyBox keyBox = new KeyBox(a.Hotkey, "Hotkey for " + a.Name);
-		GlyphButton glyphButton = new GlyphButton('u', "Move " + a.Name + " up");
-		glyphButton.Enabled = !flag;
-		GlyphButton glyphButton2 = glyphButton;
-		glyphButton = new GlyphButton('d', "Move " + a.Name + " down");
-		glyphButton.Enabled = !flag2;
-		GlyphButton glyphButton3 = glyphButton;
-		GlyphButton glyphButton4 = new GlyphButton('x', "Remove " + a.Name);
-		on.Location = new Point(S(16), num - on.Height / 2);
-		colorDot.Location = new Point(S(68), num - colorDot.Height / 2);
-		field.Bounds = new Rectangle(S(106), S(7), S(200), S(20));
-		openLabels[a] = Put(cardPanel2, string.Empty, S(103), S(28), S(200), 12, false, Gfx.Dim);
-		keyBox.Location = new Point(S(326), num - keyBox.Height / 2);
-		glyphButton2.Location = new Point(S(474), num - glyphButton2.Height / 2);
-		glyphButton3.Location = new Point(S(504), num - glyphButton3.Height / 2);
-		glyphButton4.Location = new Point(S(548), num - glyphButton4.Height / 2);
-		on.Changed += delegate
+		on.Changed += delegate { a.On = on.On; Changed(); ShowOpen(); };
+		dot.Picked += delegate(Color c) { a.Color = c; Changed(); Later(); };
+		field.TextChanged += delegate { a.Name = field.Text; Changed(); };
+		field.Enter += delegate { field.BackColor = Gfx.Field; };
+		field.Leave += delegate { field.BackColor = Gfx.Card; };
+		up.Click += delegate { Move_(a, -1); };
+		down.Click += delegate { Move_(a, 1); };
+		gone.Click += delegate { a.Space.Apps.Remove(a); Later(); };
+		card.Controls.AddRange(new Control[] { on, dot, field, move, up, down, gone });
+		return card;
+	}
+
+	// ---- Shortcuts ----
+
+	private KeyBox Key(string now, string name, Action<string> set)
+	{
+		KeyBox k = new KeyBox(now, name) { Size = new Size(S(150), S(32)) };
+		k.Picked += delegate(string v) { set(v); Changed(); };
+		return k;
+	}
+
+	private int ShortcutsTab(int left, int y, int wide)
+	{
+		Put(page, "Click a box, then press the keys you want. Backspace clears it.", left, y, wide, 13, false, Gfx.Dim);
+		y += S(32);
+		y = Title("Move windows around", left, y, wide);
+		y = Rows(left, y, wide, new[]
 		{
-			a.On = on.On;
-			Changed();
-			ShowOpen();
-		};
-		colorDot.Picked += delegate(Color c)
-		{
-			a.Color = c;
-			Changed();
-		};
-		field.TextChanged += delegate
-		{
-			a.Name = field.Text;
-			Changed();
-		};
-		field.Enter += delegate
-		{
-			field.BackColor = Gfx.Field;
-		};
-		field.Leave += delegate
-		{
-			field.BackColor = Gfx.Card;
-		};
-		keyBox.Picked += delegate(string k)
-		{
-			a.Hotkey = k;
-			Changed();
-		};
-		glyphButton2.Click += delegate
-		{
-			Move_(a, -1);
-		};
-		glyphButton3.Click += delegate
-		{
-			Move_(a, 1);
-		};
-		glyphButton4.Click += delegate
-		{
-			a.Space.Apps.Remove(a);
-			Later();
-		};
-		cardPanel2.Controls.AddRange(new Control[7]
-		{
-			on,
-			colorDot,
-			field,
-			keyBox,
-			glyphButton2,
-			glyphButton3,
-			glyphButton4
+			new Line_("Full screen and back", "The app you're in fills the screen. Press again for the split", Key(xFull, "Full screen and back", v => xFull = v)),
+			new Line_("Next size", "Steps through 1/4, 1/3, 1/2, 2/3 and 3/4", Key(xSize, "Next size", v => xSize = v)),
+			new Line_("Swap places", "Trades places with the app next to it", Key(xSwap, "Swap places", v => xSwap = v)),
+			new Line_("Free my windows", "Lets go of everything so you can drag it anywhere. Press again to hold", Key(xFree, "Free my windows", v => xFree = v))
 		});
-		return cardPanel2;
+		y = Title("Jump to an app" + (editing == string.Empty ? string.Empty : " in " + Settings.Label(editing)), left, y, wide);
+		Put(page, "Tab number means Alt and the number you see on its tab.", left, y - S(6), wide, 13, false, Gfx.Dim);
+		y += S(22);
+		y = Rows(left, y, wide, draft.Apps.Select(delegate(AppDef a)
+		{
+			return new Line_(a.Name, null, Key(a.Hotkey, "Shortcut for " + a.Name, v => { a.Hotkey = v; Later(); }));
+		}).ToArray());
+		var turns = new List<Line_>();
+		foreach (Stack each in draft.Stacks)
+		{
+			Stack s = each;
+			if (s.Apps.Count() > 1) turns.Add(new Line_("Next tab, " + Lower(NameOfSpot(s)), string.Join(", ", s.Apps.Select(a => a.Name).ToArray()), Key(s.Next, "Next tab", v => s.Next = v)));
+			if (s.Spaces.Count > 1) turns.Add(new Line_("Next group, " + Lower(NameOfSpot(s)), null, Key(s.NextSpace, "Next group", v => s.NextSpace = v)));
+		}
+		if (turns.Count > 0)
+		{
+			y = Title("Flip through tabs", left, y, wide);
+			y = Rows(left, y, wide, turns.ToArray());
+		}
+		y = Title("With the mouse", left, y, wide);
+		y = Rows(left, y, wide, new[]
+		{
+			new Line_("Drag the line between two apps", "Hold Shift for any size, without snapping", null),
+			new Line_("Double-click the line", "Even halves. Right-click it for a list of sizes", null),
+			new Line_("Drag an app to a side of the screen", "Middle of the side for a half, top or bottom of it for a quarter", null),
+			new Line_("Drag an app onto another one", "They become tabs", null),
+			new Line_("Hold Shift while you drop an app", "It stays right where you let go, until the next layout key", null),
+			new Line_("Click an app's maximize button", "Full screen, and back", null)
+		});
+		Put(page, "The Stream Deck has its own shortcuts, so nothing you change here breaks its keys.", left, y - S(8), wide, 12, false, Gfx.Dim);
+		return y + S(22);
+	}
+
+	private static string Lower(string t) { return t.Length == 0 ? t : char.ToLowerInvariant(t[0]) + t.Substring(1); }
+
+	// ---- General ----
+
+	private int GeneralTab(int left, int y, int wide)
+	{
+		Toggle start = new Toggle(startUp, "Start with Windows");
+		start.Changed += delegate { startUp = start.On; Changed(); };
+		Slider strip = new Slider(10, 40, draft.TabWidth, "Tab width");
+		strip.Changed += delegate(int v) { draft.TabWidth = v; Changed(); };
+		Slider gap = new Slider(0, 30, xGap, "Space between apps");
+		gap.Changed += delegate(int v) { xGap = v; Changed(); };
+		Toggle bar = new Toggle(draft.UseTaskbar, "Use the taskbar's space");
+		bar.Changed += delegate { draft.UseTaskbar = bar.On; Changed(); };
+		PushButton folder = new PushButton("Open folder", false) { Size = new Size(S(150), S(32)) };
+		folder.Click += delegate { try { Process.Start("explorer.exe", "\"" + Settings.Dir + "\""); } catch (Exception e) { Settings.Log(e.ToString()); } };
+		Picker theme = new Picker(new[] { "dark", "light", "windows" }, new[] { "Dark", "Light", "Match Windows" }, xTheme, "Theme") { Size = new Size(S(150), S(32)) };
+		theme.Changed += delegate(string v) { xTheme = v; Wear(v); Changed(); };
+		y = Title("Look", left, y, wide);
+		y = Rows(left, y, wide, new[]
+		{
+			new Line_("Theme", "Changes this window, the tabs and the menus", theme),
+			new Line_("Tab width", "How wide the strip of tabs is", strip),
+			new Line_("Space between apps", "0 makes them touch each other", gap),
+			new Line_("Use the taskbar's space", "For a taskbar that hides itself", bar)
+		});
+		y = Title("Sliver", left, y, wide);
+		y = Rows(left, y, wide, new[]
+		{
+			new Line_("Start with Windows", null, start),
+			new Line_("Version " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2), "Layout files, the log and older versions", folder)
+		});
+		return y;
+	}
+
+	// ---- building blocks ----
+
+	private class Line_
+	{
+		public readonly string Name, Hint;
+
+		public readonly Control Control;
+
+		public Line_(string name, string hint, Control control) { Name = name; Hint = hint; Control = control; }
+	}
+
+	private int Title(string text, int left, int y, int wide)
+	{
+		Put(page, text, left, y, wide, 17, true, Gfx.Text);
+		return y + S(34);
+	}
+
+	private int Rows(int left, int y, int wide, Line_[] lines)
+	{
+		CardPanel card = new CardPanel();
+		int h = S(6);
+		foreach (Line_ l in lines)
+		{
+			int tall = S(l.Hint == null ? 44 : 56), room = wide - S(48) - (l.Control == null ? 0 : l.Control.Width);
+			Put(card, l.Name, S(16), h + S(l.Hint == null ? 11 : 8), room, 14, false, Gfx.Text);
+			if (l.Hint != null) Put(card, l.Hint, S(16), h + S(29), room, 12, false, Gfx.Dim);
+			if (l.Control != null)
+			{
+				l.Control.Location = new Point(wide - S(16) - l.Control.Width, h + (tall - l.Control.Height) / 2);
+				card.Controls.Add(l.Control);
+				l.Control.BringToFront();
+			}
+			h += tall;
+		}
+		card.Bounds = new Rectangle(left, y, wide, h + S(6));
+		page.Controls.Add(card);
+		return y + card.Height + S(22);
+	}
+
+	private bool Sure(int apps, string what)
+	{
+		return apps == 0 || MessageBox.Show(this, "Remove " + what + " and its " + apps + ((apps != 1) ? " apps" : " app") + " from this layout?\n\nThe apps themselves aren't touched.", "Sliver", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK;
 	}
 
 	private void Move_(AppDef a, int by)
@@ -4224,7 +4456,7 @@ internal class SettingsWindow : Form
 		AppDef appDef = Settings.Owner(draft.Apps, a.Matches[0]);
 		if (appDef != null)
 		{
-			Say(appDef.Name + " is already in " + appDef.Space.Name + ".", Gfx.Bad);
+			Say(appDef.Name + " is already in this layout: " + Lower(NameOfSpot(appDef.Stack)) + ".", Gfx.Bad);
 			return;
 		}
 		a.Color = Gfx.Palette.FirstOrDefault((Color c) => !draft.Apps.Any((AppDef x) => x.Color.ToArgb() == c.ToArgb()));
@@ -4254,16 +4486,17 @@ internal class SettingsWindow : Form
 			}).ToList();
 		list.AddRange(draft.Stacks.Select((Stack x) => new
 		{
-			Name = TitleOf(x) + " Next app",
+			Name = "Next tab, " + Lower(NameOfSpot(x)),
 			Key = x.Next
 		}));
 		list.AddRange(from x in draft.Stacks
 			where x.Spaces.Count > 1
 			select new
 			{
-				Name = TitleOf(x) + " Next workspace",
+				Name = "Next group, " + Lower(NameOfSpot(x)),
 				Key = x.NextSpace
 			});
+		foreach (var x in new[] { new { Name = "Full screen and back", Key = xFull }, new { Name = "Next size", Key = xSize }, new { Name = "Swap places", Key = xSwap }, new { Name = "Free my windows", Key = xFree } }) list.Add(x);
 		var grouping = (from u in list
 			where u.Key != string.Empty
 			group u by u.Key).FirstOrDefault(g => g.Count() > 1);
@@ -4273,10 +4506,10 @@ internal class SettingsWindow : Form
 			return false;
 		}
 		draft.AssignScreens();
-		Stack over = draft.Stacks.FirstOrDefault(x => x.Mon != null && draft.Stacks.Any(z => z != x && z.Mon != null && z.Mon.DeviceName == x.Mon.DeviceName && z.Share.IntersectsWith(x.Share)));
+		Stack over = draft.Stacks.FirstOrDefault(x => x.Mon != null && draft.Stacks.Any(z => z != x && z.Mon != null && z.Mon.DeviceName == x.Mon.DeviceName && RectangleF.Intersect(z.Fine, x.Fine).Width > 1 && RectangleF.Intersect(z.Fine, x.Fine).Height > 1));
 		if (over != null)
 		{
-			Say("Two zones on the " + Settings.Describe(over.Mon).ToLowerInvariant() + " overlap.", Gfx.Bad);
+			Say("Two spots on the " + Settings.Describe(over.Mon).ToLowerInvariant() + " overlap.", Gfx.Bad);
 			return false;
 		}
 		try
@@ -4286,7 +4519,9 @@ internal class SettingsWindow : Form
 				Manager.StartsWithWindows = startUp;
 			}
 			manager.HoldKeys(false);
+			Settings.FullKey = xFull; Settings.SizeKey = xSize; Settings.SwapKey = xSwap; Settings.FreeKey_ = xFree; Settings.Gap = xGap; Settings.Theme = xTheme;
 			manager.Apply(draft);
+			ReadExtras();
 		}
 		catch (Exception ex)
 		{
@@ -4298,7 +4533,7 @@ internal class SettingsWindow : Form
 		Changed();
 		if (manager.Taken.Count > 0)
 		{
-			Say("Saved, but " + string.Join(" and ", manager.Taken.ToArray()) + ((manager.Taken.Count <= 1) ? " is" : " are") + " taken by another program.", Gfx.Palette[2]);
+			Say("Saved, but " + string.Join(" and ", manager.Taken.ToArray()) + ((manager.Taken.Count <= 1) ? " is" : " are") + " taken by another program.", Gfx.Warn);
 		}
 		else
 		{
@@ -4442,7 +4677,7 @@ internal class SettingsWindow : Form
 	{
 		get
 		{
-			return draft.ToText() != saved || startUp != Manager.StartsWithWindows;
+			return draft.ToText() != saved || startUp != Manager.StartsWithWindows || ExtrasChanged;
 		}
 	}
 
@@ -4713,7 +4948,7 @@ internal static class Native
 
 	public static void DarkTitleBar(IntPtr h)
 	{
-		int v = 1;
+		int v = Gfx.Light ? 0 : 1;
 		try
 		{
 			DwmSetWindowAttribute(h, 20, ref v, 4);
@@ -4727,7 +4962,7 @@ internal static class Native
 	{
 		try
 		{
-			SetWindowTheme(h, "DarkMode_Explorer", null);
+			SetWindowTheme(h, Gfx.Light ? "Explorer" : "DarkMode_Explorer", null);
 		}
 		catch (Exception)
 		{
@@ -5058,16 +5293,21 @@ internal class Line
 
 	public IEnumerable<Stack> Both { get { return Before.Concat(After); } }
 
+	private static bool Tabs(Stack s) { return s.Open().Count > 1 || s.OpenSpaces().Count > 1; }
+
+	// Where the mouse can grab it. It keeps off the tabs when they're right beside it.
 	public Rectangle Bar
 	{
 		get
 		{
 			Rectangle w = Mon.WorkingArea;
-			int g = Tiles.Gap;
 			int at = Upright ? w.X + (int)Math.Round(w.Width * At / 100f) : w.Y + (int)Math.Round(w.Height * At / 100f);
 			int a = Upright ? w.Y + (int)Math.Round(w.Height * From / 100f) : w.X + (int)Math.Round(w.Width * From / 100f);
 			int b = Upright ? w.Y + (int)Math.Round(w.Height * To / 100f) : w.X + (int)Math.Round(w.Width * To / 100f);
-			return Upright ? new Rectangle(at - g / 2, a, g, b - a) : new Rectangle(a, at - g / 2, b - a, g);
+			int half = Tiles.Gap / 2, more = Math.Max(0, (int)(8 * Math.Max(1f, Native.ScaleAt(new Point(w.X + 10, w.Y + 10)))) - 2 * half);
+			bool left = Upright && Before.Any(s => s.Right && Tabs(s)), right = Upright && After.Any(s => !s.Right && Tabs(s));
+			int lo = left == right ? more / 2 : left ? 0 : more, from = at - half - lo, thick = 2 * half + more;
+			return Upright ? new Rectangle(from, a, thick, b - a) : new Rectangle(a, from, b - a, thick);
 		}
 	}
 }
@@ -5080,11 +5320,11 @@ internal static class Tiles
 
 	public static readonly string[] StopNames = { "1/4", "1/3", "1/2", "2/3", "3/4" };
 
-	public static int Gap { get { return Math.Max(4, Settings.Gap) / 2 * 2; } }
+	public static int Gap { get { return Settings.Gap / 2 * 2; } }
 
 	public static string NameOf(float share)
 	{
-		int i = Array.FindIndex(Stops, s => Math.Abs(s - share) < 0.25f);
+		int i = Array.FindIndex(Stops, s => Math.Abs(s - share) < 0.5f);
 		return i < 0 ? Math.Round(share) + "%" : StopNames[i];
 	}
 
@@ -5100,6 +5340,39 @@ internal static class Tiles
 		int right = w.X + (int)Math.Round(w.Width * r.Right / 100f) - (r.Right < 100 - Near ? half : 0);
 		int bottom = w.Y + (int)Math.Round(w.Height * r.Bottom / 100f) - (r.Bottom < 100 - Near ? half : 0);
 		return Rectangle.FromLTRB(left, top, right, bottom);
+	}
+
+	// Puts one of Sliver's own windows right above the apps in these zones, but under any other window that covers it there.
+	public static void Over(Form f, List<Stack> zones, IEnumerable<IntPtr> fronts)
+	{
+		var mine = new HashSet<IntPtr>(zones.SelectMany(s => s.Apps).Where(a => a.IsOpen && !a.Free).SelectMany(a => a.Windows.Concat(new[] { a.Hwnd })));
+		var must = new HashSet<IntPtr>(fronts);
+		IntPtr last = IntPtr.Zero, after = IntPtr.Zero;
+		bool found = false, met = false, right = false;
+		Rectangle r = f.Bounds;
+		Native.EnumWindows(delegate(IntPtr h, IntPtr x)
+		{
+			if (h == f.Handle) { met = true; return true; }
+			if (mine.Contains(h) || must.Contains(h))
+			{
+				if (!found) { found = true; after = last; right = met; }
+				must.Remove(h);
+				if (must.Count == 0) return false;
+			}
+			else
+			{
+				if (!Native.IsWindowVisible(h)) return true;
+				Control c = Control.FromHandle(h);
+				if (c is Strip || c is Ghost) return true;
+				if (found && Native.RectOf(h).IntersectsWith(r)) found = false;
+			}
+			last = h;
+			met = false;
+			return true;
+		}, IntPtr.Zero);
+		if (!found || right) return;
+		if (after != IntPtr.Zero && Native.OnTop(after)) after = IntPtr.Zero;
+		Native.SetWindowPos(f.Handle, after, 0, 0, 0, 0, 0x213u);
 	}
 
 	// Grows zones into empty room next to them, sideways first.
@@ -5313,6 +5586,8 @@ internal partial class Manager
 
 	private readonly Timer soon = new Timer { Interval = 30 };
 
+	private readonly Timer lift = new Timer { Interval = 20 };
+
 	private readonly Timer watch = new Timer { Interval = 15 };
 
 	private Native.WinEventProc onMove;
@@ -5336,6 +5611,7 @@ internal partial class Manager
 		freeKey = new HotkeyWindow(delegate { }, delegate { }, delegate { }, delegate { }, delegate { });
 		Stack.Placed = delegate { soon.Stop(); soon.Start(); };
 		soon.Tick += delegate { soon.Stop(); ShowGrips(); };
+		lift.Tick += delegate { lift.Stop(); Lift(); };
 		watch.Tick += delegate { WatchDrag(); };
 		onMove = delegate(IntPtr hk, uint ev, IntPtr h, int obj, int child, uint thread, uint time)
 		{
@@ -5350,6 +5626,7 @@ internal partial class Manager
 	{
 		watch.Stop();
 		soon.Stop();
+		lift.Stop();
 		dragged = null;
 		box.Hide();
 		foreach (Grip g in grips) g.Hide();
@@ -5387,11 +5664,14 @@ internal partial class Manager
 		if (on == freeKeyOn || freeKey == null) return;
 		freeKeyOn = on;
 		freeKey.Clear();
-		if (on && Settings.FreeKey_ != string.Empty) freeKey.Add(Settings.FreeKey_, delegate
+		if (!on) return;
+		Action flip = delegate
 		{
 			TogglePause();
 			Say(paused ? "Windows are free" : "Windows are held again");
-		});
+		};
+		freeKey.Add("Ctrl+Alt+Shift+P", flip);   // the Stream Deck's
+		if (Settings.FreeKey_ != string.Empty) freeKey.Add(Settings.FreeKey_, flip);
 	}
 
 	private static string With(string text, string key) { return string.IsNullOrEmpty(key) ? text : text + "   (" + key + ")"; }
@@ -5426,6 +5706,14 @@ internal partial class Manager
 	{
 		File.WriteAllText(cfg.File_, cfg.ToText());
 		kept.Remove(Showing());
+	}
+
+	public void ResetLayout(string name)
+	{
+		if (name == Showing()) { ResetIt(); return; }
+		string from = Path.Combine(DefaultDir, name + ".ini");
+		if (File.Exists(from)) File.Copy(from, Settings.FileOf(name), true);
+		kept.Remove(name);
 	}
 
 	private void ResetIt()
@@ -5467,6 +5755,31 @@ internal partial class Manager
 
 	// ---- the line you can drag ----
 
+	// A window's resize edge reaches 7 pixels past what you see, so an app in front of its tabs would swallow half of them.
+	// The tabs and the lines go right above the apps, and stay below any other window that covers them.
+	private void Lift()
+	{
+		if (paused || cfg == null || Native.MouseDown()) return;   // not while something is being dragged. Tick comes by right after
+		foreach (Stack s in cfg.Stacks.ToArray())
+		{
+			if (s.Strip == null || !s.Strip.Visible || s.Now == null || s.Now.Front == null || !s.Now.Front.IsOpen || s.Mon == null) continue;
+			IntPtr front = s.Now.Front.Hwnd;
+			if (Native.CoversMonitor(front)) { Native.SetWindowPos(s.Strip.Handle, front, 0, 0, 0, 0, 0x213u); continue; }   // a full-screen video
+			Tiles.Over(s.Strip, Tiles.OpenOn(cfg, s.Mon), new[] { front });
+		}
+		foreach (Grip g in grips) if (g.Visible) g.Lift(cfg);
+		// The keyboard always belongs to an app, never to a line or the tabs
+		Control c = Control.FromHandle(Native.GetForegroundWindow());
+		if (!(c is Strip || c is Grip) || Native.MouseDown()) return;
+		IntPtr top = IntPtr.Zero;
+		Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+		{
+			if (apps.Any(a => a.Hwnd == h && a.IsOpen && a.Space.Front == a)) top = h;
+			return top == IntPtr.Zero;
+		}, IntPtr.Zero);
+		if (top != IntPtr.Zero) Native.Focus(top);
+	}
+
 	private void ShowGrips()
 	{
 		List<Line> lines = paused || cfg == null ? new List<Line>() : Tiles.Lines(cfg);
@@ -5476,6 +5789,7 @@ internal partial class Manager
 			if (i < lines.Count) grips[i].Put(lines[i]);
 			else grips[i].Hide();
 		}
+		Lift();
 	}
 
 	public Panes Panes { get { return panes; } }
@@ -5533,7 +5847,7 @@ internal partial class Manager
 	private void Uncover(Stack s)
 	{
 		if (!s.Covered) return;
-		foreach (Stack x in cfg.Stacks) if (x.Mon != null && s.Mon != null && x.Mon.DeviceName == s.Mon.DeviceName) x.Full = false;
+		foreach (Stack x in cfg.Stacks.ToArray()) if (x.Mon != null && s.Mon != null && x.Mon.DeviceName == s.Mon.DeviceName) x.Full = false;
 		s.Full = true;   // still full screen, now with the app you picked
 	}
 
@@ -5722,7 +6036,7 @@ internal partial class Manager
 				a.Free = true;
 				if (a.Space.Front == a) a.Space.Front = null;
 				Scan();
-				foreach (Stack s in cfg.Stacks) if (s.Changed) { s.Arrange(); if (s.Mon != null && a.Stack == s) s.Raise(); }
+				foreach (Stack s in cfg.Stacks.ToArray()) if (s.Changed) { s.Arrange(); if (s.Mon != null && a.Stack == s) s.Raise(); }
 				Native.SetForegroundWindow(a.Hwnd);
 				ShowGrips();
 				return;
@@ -5775,7 +6089,7 @@ internal partial class Manager
 		if (old.Now != null && old.Now.Front == null) old.Now = old.Spaces.FirstOrDefault(x => x.Front != null) ?? old.Now;
 		if (to.Join == null)
 		{
-			foreach (Stack s in cfg.Stacks) if (s.Mon != null && s.Mon.DeviceName == to.Mon.DeviceName) s.Full = false;
+			foreach (Stack s in cfg.Stacks.ToArray()) if (s.Mon != null && s.Mon.DeviceName == to.Mon.DeviceName) s.Full = false;
 			home.Fine = to.Spot;
 			home.Right = to.Spot.Left + to.Spot.Width / 2 > 50.5f;
 			foreach (var o in to.Others) { o.Key.Fine = o.Value; if (o.Value.Width < 99) o.Key.Right = o.Value.Left + o.Value.Width / 2 > 50.5f; }
@@ -5787,7 +6101,7 @@ internal partial class Manager
 		kept[Showing()] = cfg.ToText();
 		SetHotkeys(false);
 		UpdateGameState();
-		foreach (Stack s in cfg.Stacks) if (s.Changed || s == home) s.Arrange();
+		foreach (Stack s in cfg.Stacks.ToArray()) if (s.Changed || s == home) s.Arrange();
 		foreach (Stack s in Tiles.OpenOn(cfg, to.Mon)) if (s != home) s.Raise();
 		if (old != home && cfg.Stacks.Contains(old)) old.Raise();
 		home.Raise();
@@ -5860,7 +6174,13 @@ internal abstract class Ghost : Form
 // The line itself. Drag it, double-click it for halves, right-click it for sizes.
 internal class Grip : Ghost
 {
-	private static readonly Color Back = Color.FromArgb(24, 24, 37), Lit = Gfx.Hex("#FAB387");
+	private const double Gone = 0.01;   // can't be seen, but still feels the mouse
+
+	private readonly Timer fade = new Timer { Interval = 15 };
+
+	private DateTime since;
+
+	private static readonly Color Lit = Gfx.Hex("#FAB387");
 
 	private readonly Manager boss;
 
@@ -5874,7 +6194,14 @@ internal class Grip : Ghost
 	{
 		this.boss = boss;
 		Text = "Sliver line";
-		BackColor = Back;
+		Opacity = Gone;
+		fade.Tick += delegate
+		{
+			bool on = hot || down;
+			if ((DateTime.UtcNow - since).TotalMilliseconds < (on ? 40 : 120)) return;   // passing over it doesn't make it blink
+			Opacity = on ? Math.Min(1, Opacity + 0.2) : Math.Max(Gone, Opacity - 0.12);
+			if (on ? Opacity >= 1 : Opacity <= Gone) fade.Stop();
+		};
 	}
 
 	public void Put(Line l)
@@ -5883,37 +6210,56 @@ internal class Grip : Ghost
 		line = l;
 		Cursor = l.Upright ? Cursors.SizeWE : Cursors.SizeNS;
 		Rectangle r = l.Bar;
-		if (!Visible) { Bounds = r; Show(); }
-		hot = r.Contains(Cursor.Position) && hot;
-		// Right above the apps it sits between, so any other window still covers it
-		var apps = new HashSet<IntPtr>(l.Both.Select(s => s.Now.Front.Hwnd));
-		IntPtr first = IntPtr.Zero, above = IntPtr.Zero;
-		Native.EnumWindows(delegate(IntPtr h, IntPtr x)
+		if (!Visible)
 		{
-			if (apps.Contains(h)) { first = h; return false; }
-			if (h != Handle && Native.IsWindowVisible(h)) above = h;
-			return true;
-		}, IntPtr.Zero);
-		if (first == IntPtr.Zero || above != IntPtr.Zero && Native.OnTop(above)) above = IntPtr.Zero;
-		Native.SetWindowPos(Handle, above, r.X, r.Y, r.Width, r.Height, 0x250u);
+			hot = false;
+			Opacity = Gone;
+			Bounds = r;
+			Native.SetWindowPos(Handle, l.Before[0].Now.Front.Hwnd, r.X, r.Y, r.Width, r.Height, 0x210u);   // behind first, so it never flashes over the window in front
+			Show();
+		}
+		Native.SetWindowPos(Handle, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, 0x214u);
+		if (hot && !r.Contains(Cursor.Position)) Heat(false);
 		Invalidate();
+	}
+
+	public void Lift(Settings cfg)
+	{
+		if (line == null || down) return;
+		var fronts = line.Both.Where(s => s.Now != null && s.Now.Front != null && s.Now.Front.IsOpen).Select(s => s.Now.Front.Hwnd).ToList();
+		if (fronts.Count > 0) Tiles.Over(this, Tiles.OpenOn(cfg, line.Mon), fronts);
+	}
+
+	private void Heat(bool on)
+	{
+		if (hot == on) return;
+		hot = on;
+		since = DateTime.UtcNow;
+		fade.Start();
+		Invalidate();
+	}
+
+	protected override void Dispose(bool all)
+	{
+		if (all) fade.Dispose();
+		base.Dispose(all);
 	}
 
 	protected override void OnPaint(PaintEventArgs e)
 	{
 		Graphics g = e.Graphics;
-		g.Clear(hot || down ? Gfx.Mix(Back, Lit, 0.35f) : Back);
+		g.Clear(Gfx.Mix(Gfx.Deep, Gfx.Tone(Lit), 0.35f));
 		if (line == null) return;
 		g.SmoothingMode = SmoothingMode.AntiAlias;
-		float z = Zoom(Bounds), thick = Math.Max(3f, Math.Min(Width, Height) * 0.5f), len = Math.Min(Math.Max(Width, Height) * 0.5f, (hot || down ? 90 : 54) * z);
+		float z = Zoom(Bounds), thick = Math.Max(3f, Math.Min(Width, Height) * 0.5f), len = Math.Min(Math.Max(Width, Height) * 0.5f, 90 * z);
 		RectangleF bar = line.Upright ? new RectangleF((Width - thick) / 2f, (Height - len) / 2f, thick, len) : new RectangleF((Width - len) / 2f, (Height - thick) / 2f, len, thick);
 		using (GraphicsPath p = Gfx.Round(bar, thick / 2f))
-		using (var b = new SolidBrush(hot || down ? Lit : Gfx.Hex("#7F849C"))) g.FillPath(b, p);
+		using (var b = new SolidBrush(Gfx.Tone(Lit))) g.FillPath(b, p);
 	}
 
-	protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hot = true; Invalidate(); }
+	protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); Heat(true); }
 
-	protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = false; Invalidate(); }
+	protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Heat(false); }
 
 	protected override void OnMouseDown(MouseEventArgs e)
 	{
@@ -5955,6 +6301,9 @@ internal class Grip : Ghost
 		if (!down) return;
 		down = false;
 		Capture = false;
+		since = DateTime.UtcNow;
+		hot = Bounds.Contains(Cursor.Position);
+		fade.Start();
 		Invalidate();
 		if (!boss.Panes.Active) return;
 		Line l = line;
@@ -6096,7 +6445,7 @@ internal class Panes : Ghost
 			q.Offset(-Left, -Top);
 			q.Inflate(-(int)(4 * z), -(int)(4 * z));
 			if (q.Width < 20 || q.Height < 20) continue;
-			Color fill = Gfx.Mix(Gfx.Base, p.Color, 0.14f);
+			Color tone = Gfx.Tone(p.Color), fill = Gfx.Mix(Gfx.Base, tone, 0.14f);
 			float rad = 14 * z;
 			g.SmoothingMode = SmoothingMode.None;   // big flat areas without smoothing keep this quick
 			using (var b = new SolidBrush(fill))
@@ -6107,10 +6456,10 @@ internal class Panes : Ghost
 				foreach (PointF c in new[] { new PointF(q.X, q.Y), new PointF(q.Right - 2 * rad, q.Y), new PointF(q.X, q.Bottom - 2 * rad), new PointF(q.Right - 2 * rad, q.Bottom - 2 * rad) }) g.FillEllipse(b, c.X, c.Y, 2 * rad, 2 * rad);
 			}
 			using (GraphicsPath path = Gfx.Round(new RectangleF(q.X + 1, q.Y + 1, q.Width - 2, q.Height - 2), rad))
-			using (var pen = new Pen(p.Color, 2 * z)) g.DrawPath(pen, path);
+			using (var pen = new Pen(tone, 2 * z)) g.DrawPath(pen, path);
 			float mx = q.X + q.Width / 2f, y = q.Y + q.Height / 2f - 78 * z, ic = 56 * z;
 			if (p.Icon != null) g.DrawImage(p.Icon, mx - ic / 2, y, ic, ic);
-			using (var b = new SolidBrush(p.Color)) g.DrawString(Tiles.NameOf(l.Upright ? r.Width : r.Height), big, b, new RectangleF(q.X, y + ic + 10 * z, q.Width, 50 * z), mid);
+			using (var b = new SolidBrush(Gfx.Light ? Gfx.Mix(tone, Gfx.Strong, 0.35f) : tone)) g.DrawString(Tiles.NameOf(l.Upright ? r.Width : r.Height), big, b, new RectangleF(q.X, y + ic + 10 * z, q.Width, 50 * z), mid);
 			using (var b = new SolidBrush(Gfx.Text)) g.DrawString(p.Name, small, b, new RectangleF(q.X, y + ic + 58 * z, q.Width, 30 * z), mid);
 		}
 	}
@@ -6201,12 +6550,13 @@ internal class DropBox : Ghost
 	{
 		Graphics g = e.Graphics;
 		float z = Zoom(Bounds);
-		g.Clear(Gfx.Mix(Gfx.Dark, color, note ? 0.06f : 0.22f));
-		using (var pen = new Pen(color, (note ? 2 : 4) * z) { Alignment = PenAlignment.Inset }) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+		Color tone = Gfx.Tone(color);
+		g.Clear(Gfx.Mix(Gfx.Dark, tone, note ? 0.06f : 0.22f));
+		using (var pen = new Pen(tone, (note ? 2 : 4) * z) { Alignment = PenAlignment.Inset }) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
 		g.TextRenderingHint = TextRenderingHint.AntiAlias;
 		using (var f = new Font("Segoe UI Semibold", (note ? 20 : 30) * z, FontStyle.Regular, GraphicsUnit.Pixel))
 		using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
-		using (var b = new SolidBrush(note ? Gfx.Text : Color.White)) g.DrawString(label, f, b, new RectangleF(0, 0, Width, Height), mid);
+		using (var b = new SolidBrush(note ? Gfx.Text : Gfx.Strong)) g.DrawString(label, f, b, new RectangleF(0, 0, Width, Height), mid);
 	}
 
 	protected override void Dispose(bool all) { glide.Dispose(); away.Dispose(); base.Dispose(all); }
