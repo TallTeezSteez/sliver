@@ -2,6 +2,8 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 3.0: drag the line between two apps, drag an app to an edge, a corner or onto another zone, full screen and back with one key,
+//      swap places, step through sizes, let go of every window. Sizes are remembered per layout, moves last until the next layout key.
 // 2.8: an app that had a monitor to itself (Brave in Day) is no longer mistaken for a full-screen video, so it moves with the next layout.
 // 2.7: the Stream Deck app keys come through here, and the app they bring up gets a short colored outline.
 // 2.6: Alt+1, 2, 3... follow the tabs you can see, counting up from the bottom of each strip. Any other shortcut stays as set.
@@ -28,7 +30,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("2.8.0.0")]
+[assembly: AssemblyVersion("3.0.0.0")]
 
 internal static class Program
 {
@@ -140,6 +142,8 @@ internal class AppDef
 
 	public Space Space;
 
+	public bool Free;   // dropped with Shift held: left alone until it's dragged back or a layout key is pressed
+
 	public IntPtr Hwnd;
 
 	public List<IntPtr> Windows = new List<IntPtr>();
@@ -156,7 +160,7 @@ internal class AppDef
 	{
 		get
 		{
-			return On && Hwnd != IntPtr.Zero && !Native.IsIconic(Hwnd);
+			return On && !Free && Hwnd != IntPtr.Zero && !Native.IsIconic(Hwnd);
 		}
 	}
 }
@@ -221,7 +225,12 @@ internal class Settings
 		}
 	}
 
-	public static Settings Load(string layout)
+	// Same in every layout, kept in Sliver.ini
+	public static string FullKey = "Alt+F", SizeKey = "Alt+S", SwapKey = "Alt+X", FreeKey_ = "Alt+P";
+
+	public static int Gap = 8;
+
+	public static Settings Load(string layout, string from = null)
 	{
 		Settings settings = new Settings();
 		settings.Layout = layout;
@@ -230,7 +239,7 @@ internal class Settings
 		string a = string.Empty;
 		Stack stack = null;
 		Space space = null;
-		string[] array = (!settings2.FirstRun) ? File.ReadAllLines(settings2.File_) : "[monitor]\nscreen = auto\nside = left\nnext app = Alt+Q\nnext workspace = Alt+A\n[workspace]\nname = AI\napp: T3 Code = T3 Code | Alt+1 | #CBA6F7\napp: ChatGPT = ChatGPT, Codex | Alt+2 | #A6E3A1\napp: Claude = Claude | Alt+3 | #FAB387\n".Split('\n');
+		string[] array = (!settings2.FirstRun) ? (from != null ? from.Split('\n') : File.ReadAllLines(settings2.File_)) : "[monitor]\nscreen = auto\nside = left\nnext app = Alt+Q\nnext workspace = Alt+A\n[workspace]\nname = AI\napp: T3 Code = T3 Code | Alt+1 | #CBA6F7\napp: ChatGPT = ChatGPT, Codex | Alt+2 | #A6E3A1\napp: Claude = Claude | Alt+3 | #FAB387\n".Split('\n');
 		foreach (string text in array)
 		{
 			string text2 = text.Trim();
@@ -317,10 +326,10 @@ internal class Settings
 			}
 			else if (text5 == "zone" && stack != null)
 			{
-				int[] p = text4.Split(' ').Where(x => x != string.Empty).Select(delegate(string x) { int v; return int.TryParse(x, out v) ? v : -1; }).ToArray();
-				if (p.Length == 4 && p.All(x => x >= 0) && p[2] >= 10 && p[3] >= 10 && p[0] + p[2] <= 100 && p[1] + p[3] <= 100)
+				float[] p = text4.Split(' ').Where(x => x != string.Empty).Select(delegate(string x) { float v; return float.TryParse(x, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : -1f; }).ToArray();
+				if (p.Length == 4 && p.All(x => x >= 0) && p[2] >= 5 && p[3] >= 5 && p[0] + p[2] <= 100.1f && p[1] + p[3] <= 100.1f)
 				{
-					stack.Share = new Rectangle(p[0], p[1], p[2], p[3]);
+					stack.Fine = new RectangleF(p[0], p[1], p[2], p[3]);
 				}
 			}
 			else if (text5 == "side" && stack != null)
@@ -331,6 +340,11 @@ internal class Settings
 			{
 				settings2.WithGame = text4;
 			}
+			else if (text5 == "full screen key") FullKey = text4;
+			else if (text5 == "next size key") SizeKey = text4;
+			else if (text5 == "swap key") SwapKey = text4;
+			else if (text5 == "free key") FreeKey_ = text4;
+			else if (text5 == "gap" && int.TryParse(text4, out result)) Gap = Math.Max(4, Math.Min(40, result));
 			else if (text5 == "use taskbar space")
 			{
 				settings2.UseTaskbar = (text4.ToLowerInvariant() == "yes");
@@ -401,7 +415,7 @@ internal class Settings
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("[monitor]");
 			stringBuilder.AppendLine("screen = " + stack.Monitor);
-			if (stack.Share != Stack.Whole) stringBuilder.AppendLine("zone = " + stack.Share.X + " " + stack.Share.Y + " " + stack.Share.Width + " " + stack.Share.Height);
+			if (stack.Share != Stack.Whole) stringBuilder.AppendLine("zone = " + stack.ZoneText);
 			stringBuilder.AppendLine("side = " + ((!stack.Right) ? "left" : "right"));
 			stringBuilder.AppendLine("next app = " + stack.Next);
 			stringBuilder.AppendLine("next workspace = " + stack.NextSpace);
@@ -419,6 +433,15 @@ internal class Settings
 		stringBuilder.AppendLine("[options]");
 		stringBuilder.AppendLine("tab = " + TabWidth);
 		stringBuilder.AppendLine("use taskbar space = " + ((!UseTaskbar) ? "no" : "yes"));
+		if (Layout == string.Empty)
+		{
+			stringBuilder.AppendLine("; Extra shortcuts. Leave one empty to turn it off. gap = the space between two apps, in pixels");
+			stringBuilder.AppendLine("full screen key = " + FullKey);
+			stringBuilder.AppendLine("next size key = " + SizeKey);
+			stringBuilder.AppendLine("swap key = " + SwapKey);
+			stringBuilder.AppendLine("free key = " + FreeKey_);
+			stringBuilder.AppendLine("gap = " + Gap);
+		}
 		return stringBuilder.ToString();
 	}
 
@@ -523,20 +546,42 @@ internal class Stack
 
 	public string Monitor = "auto";
 
-	public Rectangle Share = Whole;   // the part of the monitor this zone gets, in percent
+	public RectangleF Fine = new RectangleF(0, 0, 100, 100);   // the part of the monitor this zone gets, in percent
+
+	// The same in whole percents, for the Settings window
+	public Rectangle Share
+	{
+		get { return Rectangle.FromLTRB((int)Math.Round(Fine.Left), (int)Math.Round(Fine.Top), (int)Math.Round(Fine.Right), (int)Math.Round(Fine.Bottom)); }
+		set { Fine = value; }
+	}
+
+	public string ZoneText { get { return string.Join(" ", new[] { Fine.X, Fine.Y, Fine.Width, Fine.Height }.Select(v => Math.Round(v, 2).ToString(CultureInfo.InvariantCulture)).ToArray()); } }
 
 	public Settings All;
 
-	// This zone in pixels. If it's the only zone on its monitor with an app open, it gets the whole monitor.
-	public Rectangle Area
+	public bool Full;   // has its monitor to itself for now, the other zones wait behind it
+
+	private bool Neighbor(Stack x) { return x != this && x.Mon != null && Mon != null && x.Mon.DeviceName == Mon.DeviceName; }
+
+	public bool Covered { get { return !Full && All != null && All.Stacks.Any(x => Neighbor(x) && x.Full && x.Apps.Any(a => a.IsOpen)); } }
+
+	// The zone in percent, with the room of closed neighbors added.
+	public RectangleF Room
 	{
 		get
 		{
-			if (Mon == null) return Rectangle.Empty;
-			Rectangle w = Mon.WorkingArea;
-			if (Share == Whole || !All.Stacks.Any(x => x != this && x.Mon != null && x.Mon.DeviceName == Mon.DeviceName && x.Apps.Any(a => a.IsOpen))) return w;
-			return Rectangle.FromLTRB(w.X + w.Width * Share.Left / 100, w.Y + w.Height * Share.Top / 100, w.X + w.Width * Share.Right / 100, w.Y + w.Height * Share.Bottom / 100);
+			if (Full || All == null) return new RectangleF(0, 0, 100, 100);
+			List<Stack> there = All.Stacks.Where(x => x == this || Neighbor(x)).ToList();
+			List<Stack> open = there.Where(x => x == this || x.Apps.Any(a => a.IsOpen)).ToList();
+			if (open.Count == 1) return new RectangleF(0, 0, 100, 100);
+			return open.Count == there.Count ? Fine : Tiles.Fill(open.Select(x => x.Fine).ToList())[open.IndexOf(this)];
 		}
+	}
+
+	// This zone in pixels, with half a gap off each side that touches another zone.
+	public Rectangle Area
+	{
+		get { return Mon == null ? Rectangle.Empty : Tiles.Pixels(Mon.WorkingArea, Room); }
 	}
 
 	// Where each window came to rest after it was placed. If one moves, it's put back.
@@ -545,6 +590,8 @@ internal class Stack
 	private int nudges;
 
 	public void Calm() { nudges = 0; }
+
+	public bool Rested(IntPtr h) { return rest.ContainsKey(h); }
 
 	public bool Strayed
 	{
@@ -625,7 +672,7 @@ internal class Stack
 
 	private string State()
 	{
-		return string.Join(",", (from a in Open()
+		return (Covered ? "behind/" : string.Empty) + string.Join(",", (from a in Open()
 			select a.Hwnd + a.Key).ToArray()) + "/" + Spaces.IndexOf(Now) + "/" + Area;
 	}
 
@@ -683,7 +730,7 @@ internal class Stack
 
 	public void Raise()
 	{
-		if (Now == null || Now.Front == null || !Now.Front.IsOpen) return;
+		if (Now == null || Now.Front == null || !Now.Front.IsOpen || Covered) return;
 		if (Curtain.Covering && Mon != null && Mon.Primary)
 		{
 			Native.Focus(Now.Front.Hwnd);   // the other way would show it in front of the panels for a frame
@@ -716,9 +763,19 @@ internal class Stack
 		return above;
 	}
 
+	public static Action Placed = delegate { };
+
 	private void Place()
 	{
 		lastState = State();
+		if (Covered)
+		{
+			Strip.Hide();
+			settle.Stop();
+			rest.Clear();
+			return;
+		}
+		Placed();
 		if (Mon == null || Now == null || Now.Front == null || !Now.Front.IsOpen)
 		{
 			Strip.Hide();
@@ -762,7 +819,7 @@ internal class Stack
 	}
 }
 
-internal class Manager : ApplicationContext
+internal partial class Manager : ApplicationContext
 {
 	private static readonly string[] NotGames = new string[6]
 	{
@@ -871,6 +928,7 @@ internal class Manager : ApplicationContext
 			ForegroundChanged();
 		};
 		hook = Native.SetWinEventHook(3u, 3u, IntPtr.Zero, onForeground, 0u, 0u, 2u);
+		StartTiles();
 		poll.Tick += delegate
 		{
 			Tick();
@@ -921,7 +979,8 @@ internal class Manager : ApplicationContext
 				stack.Dispose();
 			}
 		}
-		cfg = Settings.Load(Showing());
+		string moved;
+		cfg = Settings.Load(Showing(), kept.TryGetValue(Showing(), out moved) ? moved : null);
 		Mon.UseTaskbar = cfg.UseTaskbar;
 		cfg.AssignScreens();
 		apps = cfg.Apps.Where((AppDef a) => a.On).ToList();
@@ -970,6 +1029,7 @@ internal class Manager : ApplicationContext
 		sure = 0;
 		curtain.Away();
 		known = new HashSet<IntPtr>(Games());
+		kept.Clear();   // a layout key puts every app back in its own place
 		UseLayout();
 	}
 
@@ -1067,7 +1127,8 @@ internal class Manager : ApplicationContext
 		{
 			bool still = Quiet();
 			IntPtr fg = Native.GetForegroundWindow();
-			if (!still && (fg != seen || apps.Any((AppDef a) => (a.Stack.Now != a.Space || a.Space.Front != a) && a.Hwnd != IntPtr.Zero && a.Hwnd == fg)))
+			if (!still && Maximized(fg)) return;
+			if (!still && (fg != seen || apps.Any((AppDef a) => (a.Stack.Now != a.Space || a.Space.Front != a || a.Stack.Covered) && !a.Free && a.Hwnd != IntPtr.Zero && a.Hwnd == fg)))
 			{
 				ForegroundChanged();
 			}
@@ -1099,9 +1160,10 @@ internal class Manager : ApplicationContext
 		seen = fg;
 		foreach (Stack s in cfg.Stacks) s.Calm();
 		AppDef appDef = apps.FirstOrDefault((AppDef a) => a.Hwnd != IntPtr.Zero && a.Hwnd == fg);
+		if (appDef != null && appDef.Free) return;
 		if (appDef == null)
 		{
-			appDef = apps.FirstOrDefault((AppDef a) => a.Windows.Contains(fg) && a.Stack.OnStage(fg));
+			appDef = apps.FirstOrDefault((AppDef a) => !a.Free && a.Windows.Contains(fg) && a.Stack.OnStage(fg));
 			if (appDef != null)
 			{
 				appDef.Hwnd = fg;
@@ -1116,6 +1178,7 @@ internal class Manager : ApplicationContext
 		{
 			appDef.Space.Front = appDef;
 			appDef.Stack.Now = appDef.Space;
+			Uncover(appDef.Stack);
 		}
 		foreach (Stack stack in cfg.Stacks)
 		{
@@ -1213,8 +1276,14 @@ internal class Manager : ApplicationContext
 		{
 			Native.ShowWindow(app.Hwnd, 9);
 		}
+		if (app.Free)
+		{
+			Native.SetForegroundWindow(app.Hwnd);
+			return;
+		}
 		app.Space.Front = app;
 		app.Stack.Now = app.Space;
+		Uncover(app.Stack);
 		Native.SetForegroundWindow(app.Hwnd);
 		Native.SetWindowPos(app.Hwnd, IntPtr.Zero, 0, 0, 0, 0, 19u);
 		if (!paused)
@@ -1241,16 +1310,23 @@ internal class Manager : ApplicationContext
 			}
 		}
 		SetHotkeys(!gameUp && !paused && !holdKeys);
+		WindowsSnap(paused || gameUp || !apps.Any(a => a.IsOpen && a.Hwnd == fg));
 	}
 
 	private void SetHotkeys(bool on)
 	{
+		FreeKeyOn(!holdKeys && (on || paused));
 		if (on != hotkeysOn)
 		{
 			hotkeysOn = on;
 			keys.Clear();
 			if (on)
 			{
+				AddKey(Settings.FullKey, FullOrSplit);
+				AddKey(Settings.SizeKey, NextSize);
+				AddKey(Settings.SwapKey, Swap);
+				AddKey("Ctrl+Alt+Shift+K", KeepKey);   // the Stream Deck's Keep and Reset keys
+				AddKey("Ctrl+Alt+Shift+R", ResetKey);
 				foreach (AppDef app2 in apps)
 				{
 					AppDef app = app2;
@@ -1436,7 +1512,9 @@ internal class Manager : ApplicationContext
 		{
 			OpenSettings();
 		});
-		Item(items, "Pause", paused, delegate
+		TileMenu(items);
+		items.Add(new ToolStripSeparator());
+		Item(items, With("Free my windows", Settings.FreeKey_), paused, delegate
 		{
 			TogglePause();
 		});
@@ -1476,6 +1554,7 @@ internal class Manager : ApplicationContext
 	public void Apply(Settings s)
 	{
 		s.Save();
+		kept.Clear();
 		LoadSettings();
 	}
 
@@ -1499,6 +1578,8 @@ internal class Manager : ApplicationContext
 	private void TogglePause()
 	{
 		paused = !paused;
+		StopTiles();
+		foreach (AppDef a in apps) a.Free = false;
 		curtain.Away();
 		gameChecked = IntPtr.Zero;
 		foreach (Stack stack in cfg.Stacks)
@@ -1520,6 +1601,7 @@ internal class Manager : ApplicationContext
 		poll.Stop();
 		mouseUp.Stop();
 		SetHotkeys(false);
+		EndTiles();
 		Native.UnhookWinEvent(hook);
 		card.Dispose();
 		glow.Dispose();
@@ -4790,6 +4872,53 @@ internal static class Native
 		}
 	}
 
+	[StructLayout(LayoutKind.Sequential)]
+	private struct MINMAX { public Point Reserved, MaxSize, MaxPos, MinTrack, MaxTrack; }
+
+	[DllImport("user32", EntryPoint = "SendMessageTimeoutW")]
+	private static extern IntPtr AskSize(IntPtr h, int msg, IntPtr w, ref MINMAX l, int flags, int ms, out IntPtr result);
+
+	// The smallest an app lets itself be, so the line stops there instead of leaving two apps on top of each other.
+	public static Size MinSize(IntPtr h)
+	{
+		MINMAX m = default(MINMAX);
+		IntPtr result;
+		if (IsHungAppWindow(h) || AskSize(h, 0x24, IntPtr.Zero, ref m, 2, 80, out result) == IntPtr.Zero) return Size.Empty;
+		return m.MinTrack.X < 0 || m.MinTrack.Y < 0 || m.MinTrack.X > 3000 || m.MinTrack.Y > 3000 ? Size.Empty : new Size(m.MinTrack);
+	}
+
+	[DllImport("user32")]
+	private static extern bool SystemParametersInfo(uint what, uint a, IntPtr b, uint how);
+
+	[DllImport("user32", EntryPoint = "SystemParametersInfoW")]
+	private static extern bool AskInfo(uint what, uint a, out int b, uint how);
+
+	// Only until sign-out, nothing is saved in Windows
+	public static bool SetSnap(bool on)
+	{
+		int now;
+		SystemParametersInfo(0x83u, on ? 1u : 0u, new IntPtr(on ? 1 : 0), 0u);
+		return AskInfo(0x82u, 0u, out now, 0u) && (now != 0) == on;
+	}
+
+	public static bool ShiftDown() { return GetAsyncKeyState(16) < 0; }
+
+	public static IntPtr Above(IntPtr h) { return GetWindow(h, 3u); }
+
+	public static bool OnTop(IntPtr h) { return (GetWindowLong(h, -20) & 8) != 0; }
+
+	// What you see of a window, without the invisible border around it
+	public static Rectangle Seen(IntPtr h)
+	{
+		RECT r;
+		return DwmGetWindowAttribute(h, 9, out r, 16) == 0 && r.Rect.Width > 0 ? r.Rect : RectOf(h);
+	}
+
+	public static bool LeftDown() { return GetAsyncKeyState(GetSystemMetrics(23) != 0 ? 2 : 1) < 0; }
+
+	[DllImport("user32")]
+	private static extern int GetSystemMetrics(int i);
+
 	public static bool MouseDown()
 	{
 		return GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0;
@@ -4834,7 +4963,7 @@ internal static class Native
 			return false;
 		}
 		RECT r;
-		return IsIconic(h) || (GetWindowRect(h, out r) && r.Rect.Width >= 480 && r.Rect.Height >= 320);
+		return IsIconic(h) || (GetWindowRect(h, out r) && ((r.Rect.Width >= 440 && r.Rect.Height >= 320) || (Held.Contains(h) && r.Rect.Width >= 100 && r.Rect.Height >= 100)));
 	}
 
 	public static bool CoversMonitor(IntPtr h)
@@ -4850,8 +4979,12 @@ internal static class Native
 		return frame != 0xC40000 && (!IsZoomed(h) || frame == 0) && r.Rect.Contains(Mon.Of(r.Rect).Bounds);
 	}
 
+	// Windows Sliver has placed. A quarter of a small monitor makes them smaller than most main windows.
+	public static readonly HashSet<IntPtr> Held = new HashSet<IntPtr>();
+
 	public static void Place(IntPtr h, Rectangle r, IntPtr after)
 	{
+		Held.Add(h);
 		if (IsHungAppWindow(h))
 		{
 			return;
@@ -4910,3 +5043,1171 @@ internal static class Native
 	}
 }
 
+// ---- 3.0: moving things around by hand ----
+
+// The line between zones. Everything on it moves together.
+internal class Line
+{
+	public Mon Mon;
+
+	public bool Upright;   // apps side by side
+
+	public float At, From, To;   // percent of the monitor
+
+	public readonly List<Stack> Before = new List<Stack>(), After = new List<Stack>();
+
+	public IEnumerable<Stack> Both { get { return Before.Concat(After); } }
+
+	public Rectangle Bar
+	{
+		get
+		{
+			Rectangle w = Mon.WorkingArea;
+			int g = Tiles.Gap;
+			int at = Upright ? w.X + (int)Math.Round(w.Width * At / 100f) : w.Y + (int)Math.Round(w.Height * At / 100f);
+			int a = Upright ? w.Y + (int)Math.Round(w.Height * From / 100f) : w.X + (int)Math.Round(w.Width * From / 100f);
+			int b = Upright ? w.Y + (int)Math.Round(w.Height * To / 100f) : w.X + (int)Math.Round(w.Width * To / 100f);
+			return Upright ? new Rectangle(at - g / 2, a, g, b - a) : new Rectangle(a, at - g / 2, b - a, g);
+		}
+	}
+}
+
+internal static class Tiles
+{
+	private const float Near = 0.3f;
+
+	public static readonly float[] Stops = { 25f, 100f / 3, 50f, 200f / 3, 75f };
+
+	public static readonly string[] StopNames = { "1/4", "1/3", "1/2", "2/3", "3/4" };
+
+	public static int Gap { get { return Math.Max(4, Settings.Gap) / 2 * 2; } }
+
+	public static string NameOf(float share)
+	{
+		int i = Array.FindIndex(Stops, s => Math.Abs(s - share) < 0.25f);
+		return i < 0 ? Math.Round(share) + "%" : StopNames[i];
+	}
+
+	public static bool Same(float a, float b) { return Math.Abs(a - b) < Near; }
+
+	private static bool Overlap(float a1, float a2, float b1, float b2) { return Math.Min(a2, b2) - Math.Max(a1, b1) > Near; }
+
+	public static Rectangle Pixels(Rectangle w, RectangleF r)
+	{
+		int half = Gap / 2;
+		int left = w.X + (int)Math.Round(w.Width * r.Left / 100f) + (r.Left > Near ? half : 0);
+		int top = w.Y + (int)Math.Round(w.Height * r.Top / 100f) + (r.Top > Near ? half : 0);
+		int right = w.X + (int)Math.Round(w.Width * r.Right / 100f) - (r.Right < 100 - Near ? half : 0);
+		int bottom = w.Y + (int)Math.Round(w.Height * r.Bottom / 100f) - (r.Bottom < 100 - Near ? half : 0);
+		return Rectangle.FromLTRB(left, top, right, bottom);
+	}
+
+	// Grows zones into empty room next to them, sideways first.
+	public static List<RectangleF> Fill(List<RectangleF> all)
+	{
+		List<RectangleF> list = all.ToList();
+		for (int i = 0; i < list.Count; i++)
+		{
+			RectangleF me = list[i];
+			List<RectangleF> others = list.Where((x, n) => n != i).ToList();
+			var row = others.Where(o => Overlap(o.Top, o.Bottom, me.Top, me.Bottom)).ToList();
+			float l = row.Where(o => o.Right <= me.Left + Near).Select(o => o.Right).DefaultIfEmpty(0f).Max();
+			float r = row.Where(o => o.Left >= me.Right - Near).Select(o => o.Left).DefaultIfEmpty(100f).Min();
+			me = RectangleF.FromLTRB(l, me.Top, r, me.Bottom);
+			var col = others.Where(o => Overlap(o.Left, o.Right, me.Left, me.Right)).ToList();
+			float t = col.Where(o => o.Bottom <= me.Top + Near).Select(o => o.Bottom).DefaultIfEmpty(0f).Max();
+			float b = col.Where(o => o.Top >= me.Bottom - Near).Select(o => o.Top).DefaultIfEmpty(100f).Min();
+			list[i] = RectangleF.FromLTRB(me.Left, t, me.Right, b);
+		}
+		return list;
+	}
+
+	public static List<Stack> OpenOn(Settings cfg, Mon m)
+	{
+		return cfg.Stacks.Where(s => s.Mon != null && s.Mon.DeviceName == m.DeviceName && s.Now != null && s.Now.Front != null && s.Now.Front.IsOpen).ToList();
+	}
+
+	public static List<Line> Lines(Settings cfg)
+	{
+		var lines = new List<Line>();
+		foreach (Mon m in cfg.Stacks.Where(s => s.Mon != null).Select(s => s.Mon).GroupBy(x => x.DeviceName).Select(g => g.First()))
+		{
+			List<Stack> open = OpenOn(cfg, m);
+			if (open.Count < 2 || open.Any(s => s.Full)) continue;
+			var room = open.ToDictionary(s => s, s => s.Room);
+			foreach (bool up in new[] { true, false })
+			{
+				Func<Stack, float> lo = s => up ? room[s].Left : room[s].Top, hi = s => up ? room[s].Right : room[s].Bottom;
+				Func<Stack, float> from = s => up ? room[s].Top : room[s].Left, to = s => up ? room[s].Bottom : room[s].Right;
+				var used = new HashSet<Stack>();
+				foreach (Stack first in open.OrderBy(from))
+				{
+					if (used.Contains(first) || hi(first) > 100 - Near) continue;
+					var line = new Line { Mon = m, Upright = up, At = hi(first) };
+					line.Before.Add(first);
+					for (bool more = true; more; )   // everything that touches it from either side comes along
+					{
+						more = false;
+						foreach (Stack s in open)
+						{
+							if (!line.After.Contains(s) && Same(lo(s), line.At) && line.Before.Any(b => Overlap(from(b), to(b), from(s), to(s)))) { line.After.Add(s); more = true; }
+							if (!line.Before.Contains(s) && Same(hi(s), line.At) && line.After.Any(b => Overlap(from(b), to(b), from(s), to(s)))) { line.Before.Add(s); more = true; }
+						}
+					}
+					foreach (Stack s in line.Before) used.Add(s);
+					if (line.After.Count == 0) continue;
+					line.From = line.Both.Min(from);
+					line.To = line.Both.Max(to);
+					lines.Add(line);
+				}
+			}
+		}
+		return lines;
+	}
+
+	// Quarters, thirds and halves pull the line in when it's close.
+	public static float Snap(Line line, float at)
+	{
+		Rectangle w = line.Mon.WorkingArea;
+		float near = 26 * Math.Max(1f, Native.ScaleAt(new Point(w.X + 10, w.Y + 10))) * 100f / (line.Upright ? w.Width : w.Height);
+		float stop = Stops.OrderBy(s => Math.Abs(s - at)).First();
+		return Math.Abs(stop - at) < near ? stop : at;
+	}
+
+	// How far the line can go before an app on it gets smaller than it allows.
+	public static void Limits(Line line, out float lo, out float hi)
+	{
+		Rectangle w = line.Mon.WorkingArea;
+		float all = line.Upright ? w.Width : w.Height;
+		Func<Stack, float> least = delegate(Stack s)
+		{
+			int most = 0;
+			foreach (AppDef a in s.Open())
+			{
+				Size m = Native.MinSize(a.Hwnd);
+				most = Math.Max(most, line.Upright ? m.Width : m.Height);
+			}
+			most = Math.Min(most, (int)(all * 0.6f)) + (line.Upright && s.Open().Count > 1 ? s.TabWidth : 0) + Gap;
+			int floor = (int)((line.Upright ? 340 : 220) * Math.Max(1f, Native.ScaleAt(new Point(w.X + 10, w.Y + 10))));   // any thinner and nothing in it is readable
+			return Math.Min(48f, Math.Max(floor, most) * 100f / all);
+		};
+		lo = line.Before.Max(s => (line.Upright ? s.Room.Left : s.Room.Top) + least(s));
+		hi = line.After.Min(s => (line.Upright ? s.Room.Right : s.Room.Bottom) - least(s));
+		if (lo > hi) lo = hi = line.At;
+	}
+
+	public static void Move(Settings cfg, Line line, float at)
+	{
+		foreach (Stack s in cfg.Stacks.Where(x => x.Mon != null && x.Mon.DeviceName == line.Mon.DeviceName))
+		{
+			RectangleF f = s.Fine;
+			bool before = Same(line.Upright ? f.Right : f.Bottom, line.At), after = Same(line.Upright ? f.Left : f.Top, line.At);
+			bool open = line.Both.Contains(s);
+			if (!open && s.Apps.Any(a => a.IsOpen)) continue;   // an open zone that isn't on this line
+			if (line.Before.Contains(s) || (!open && before)) f = line.Upright ? RectangleF.FromLTRB(f.Left, f.Top, at, f.Bottom) : RectangleF.FromLTRB(f.Left, f.Top, f.Right, at);
+			else if (line.After.Contains(s) || (!open && after)) f = line.Upright ? RectangleF.FromLTRB(at, f.Top, f.Right, f.Bottom) : RectangleF.FromLTRB(f.Left, at, f.Right, f.Bottom);
+			if (f.Width > 4 && f.Height > 4) s.Fine = f;
+		}
+	}
+}
+
+// Where a dragged app would land, and what that does to the zones around it.
+internal class Landing
+{
+	public Mon Mon;
+
+	public Stack Join;   // becomes a tab here
+
+	public string Name;
+
+	public RectangleF Spot;   // its own place, once the others have made room
+
+	public readonly List<KeyValuePair<Stack, RectangleF>> Others = new List<KeyValuePair<Stack, RectangleF>>();
+
+	public readonly List<Stack> Folded = new List<Stack>();   // no room left: their apps become tabs beside the dragged one
+
+	public Rectangle Pixels { get { return Join != null ? Join.Area : Tiles.Pixels(Mon.WorkingArea, Spot); } }
+
+	private const float Small = 20f;
+
+	public static Landing At(Settings cfg, AppDef app, Mon m, Point p)
+	{
+		Rectangle w = m.WorkingArea;
+		float x = (p.X - w.X) * 100f / w.Width, y = (p.Y - w.Y) * 100f / w.Height;
+		float edge = 6f;
+		bool left = x < edge, right = x > 100 - edge, low = y > 100 - edge;
+		List<Stack> open = Tiles.OpenOn(cfg, m);
+		bool alone = open.All(s => s.Open().All(a => a == app));
+		if (alone) return open.Count > 0 && !app.Free ? null : new Landing { Mon = m, Spot = new RectangleF(0, 0, 100, 100), Name = "Whole screen" };
+		if (open.Any(s => s.Full)) left = right = low = false;
+		if (left || right || low)
+		{
+			bool top = !low && y < 28, bottom = !low && y > 72;
+			if (low) { left = x < 28; right = x > 72; bottom = left || right; }
+			if (low && !bottom) return Split(cfg, app, m, new RectangleF(0, 50, 100, 50), "Bottom half");
+			var r = new RectangleF(right ? 50 : 0, bottom ? 50 : 0, 50, top || bottom ? 50 : 100);
+			string side = right ? "right" : "left";
+			return Split(cfg, app, m, r, top ? "Top " + side + " quarter" : bottom ? "Bottom " + side + " quarter" : right ? "Right half" : "Left half");
+		}
+		Stack over = open.FirstOrDefault(s => !s.Covered && s.Room.Contains(x, y));
+		if (over == null || (over == app.Stack && !app.Free)) return null;
+		return new Landing { Mon = m, Join = over, Name = "Tab with " + over.Now.Front.Name };
+	}
+
+	public static Landing Split(Settings cfg, AppDef app, Mon m, RectangleF want, string name)
+	{
+		var land = new Landing { Mon = m, Name = name };
+		var zones = Tiles.OpenOn(cfg, m).Where(s => s.Open().Any(a => a != app)).ToList();
+		var old = Tiles.OpenOn(cfg, m).FirstOrDefault(s => s == app.Stack && !zones.Contains(s));
+		var rooms = zones.ToDictionary(s => s, s => s.Full ? s.Fine : s.Room);
+		var pushed = new List<Stack>();
+		bool half = want.Width > 99 || want.Height > 99;
+		if (half && zones.Count > 0)
+		{
+			// the rest keep their arrangement, squeezed into the other half
+			float l = rooms.Values.Min(r => r.Left), t = rooms.Values.Min(r => r.Top), rr = rooms.Values.Max(r => r.Right), b = rooms.Values.Max(r => r.Bottom);
+			var to = want.Width > 99 ? new RectangleF(0, 100 - want.Height - want.Y, 100, 100 - want.Height) : new RectangleF(100 - want.Width - want.X, 0, 100 - want.Width, 100);
+			var next = zones.ToDictionary(s => s, s => RectangleF.FromLTRB(to.X + (rooms[s].Left - l) / (rr - l) * to.Width, to.Y + (rooms[s].Top - t) / (b - t) * to.Height, to.X + (rooms[s].Right - l) / (rr - l) * to.Width, to.Y + (rooms[s].Bottom - t) / (b - t) * to.Height));
+			if (next.Values.Any(r => r.Width < Small || r.Height < Small))
+			{
+				bool rows = to.Height >= to.Width;
+				int n = 0;
+				foreach (Stack s in zones.OrderBy(s => rooms[s].Top).ThenBy(s => rooms[s].Left).ToList())
+				{
+					next[s] = rows ? new RectangleF(to.X, to.Y + to.Height * n / zones.Count, to.Width, to.Height / zones.Count) : new RectangleF(to.X + to.Width * n / zones.Count, to.Y, to.Width / zones.Count, to.Height);
+					n++;
+				}
+			}
+			rooms = next;
+		}
+		else foreach (Stack s in zones)
+		{
+			RectangleF r = rooms[s];
+			if (RectangleF.Intersect(r, want).Width < 0.3f || RectangleF.Intersect(r, want).Height < 0.3f) continue;
+			var cuts = new[]
+			{
+				RectangleF.FromLTRB(r.Left, r.Top, Math.Min(r.Right, want.Left), r.Bottom),
+				RectangleF.FromLTRB(Math.Max(r.Left, want.Right), r.Top, r.Right, r.Bottom),
+				RectangleF.FromLTRB(r.Left, r.Top, r.Right, Math.Min(r.Bottom, want.Top)),
+				RectangleF.FromLTRB(r.Left, Math.Max(r.Top, want.Bottom), r.Right, r.Bottom)
+			}.Where(c => c.Width >= Small && c.Height >= Small).OrderByDescending(c => (int)(c.Width * c.Height)).ToList();
+			if (cuts.Count > 0) rooms[s] = cuts[0]; else pushed.Add(s);
+		}
+		if (pushed.Count == 1 && old != null) rooms[pushed[0]] = old.Full ? old.Fine : old.Room;   // they trade places
+		else land.Folded.AddRange(pushed);
+		// Whoever gets the empty room: the others first, so the dragged one stays the size it was dropped at
+		var list = zones.Where(s => !land.Folded.Contains(s)).ToList();
+		var all = Tiles.Fill(list.Select(s => rooms[s]).Concat(new[] { want }).ToList());
+		for (int i = 0; i < list.Count; i++) land.Others.Add(new KeyValuePair<Stack, RectangleF>(list[i], all[i]));
+		land.Spot = all[list.Count];
+		return land;
+	}
+}
+
+internal partial class Manager
+{
+	// Arrangements made by hand, per layout. They survive a game opening and closing, and end with the next layout key.
+	private readonly Dictionary<string, string> kept = new Dictionary<string, string>();
+
+	private readonly List<Grip> grips = new List<Grip>();
+
+	private readonly Timer soon = new Timer { Interval = 30 };
+
+	private readonly Timer watch = new Timer { Interval = 15 };
+
+	private Native.WinEventProc onMove;
+
+	private IntPtr moveHook;
+
+	private Panes panes;
+
+	private DropBox box;
+
+	private HotkeyWindow freeKey;
+
+	private bool freeKeyOn;
+
+	private static readonly string DefaultDir = Path.Combine(Settings.LayoutDir, "Defaults");
+
+	private void StartTiles()
+	{
+		panes = new Panes();
+		box = new DropBox();
+		freeKey = new HotkeyWindow(delegate { }, delegate { }, delegate { }, delegate { }, delegate { });
+		Stack.Placed = delegate { soon.Stop(); soon.Start(); };
+		soon.Tick += delegate { soon.Stop(); ShowGrips(); };
+		watch.Tick += delegate { WatchDrag(); };
+		onMove = delegate(IntPtr hk, uint ev, IntPtr h, int obj, int child, uint thread, uint time)
+		{
+			try { if (ev == 0xA) DragStarts(h); else DragEnds(); }
+			catch (Exception e) { Settings.Log(e.ToString()); }
+		};
+		moveHook = Native.SetWinEventHook(0xAu, 0xBu, IntPtr.Zero, onMove, 0u, 0u, 2u);
+		KeepDefaults();
+	}
+
+	private void StopTiles()
+	{
+		watch.Stop();
+		soon.Stop();
+		dragged = null;
+		box.Hide();
+		foreach (Grip g in grips) g.Hide();
+	}
+
+	private void EndTiles()
+	{
+		StopTiles();
+		WindowsSnap(true);
+		Native.UnhookWinEvent(moveHook);
+		FreeKeyOn(false);
+		foreach (Grip g in grips) g.Dispose();
+		panes.Dispose();
+		box.Dispose();
+	}
+
+	// The layouts as they were before anything was dragged, for "Reset this layout"
+	private static void KeepDefaults()
+	{
+		try
+		{
+			if (!Directory.Exists(Settings.LayoutDir)) return;
+			Directory.CreateDirectory(DefaultDir);
+			foreach (string n in Settings.Layouts())
+			{
+				string to = Path.Combine(DefaultDir, n + ".ini");
+				if (!File.Exists(to)) File.Copy(Settings.FileOf(n), to);
+			}
+		}
+		catch (Exception e) { Settings.Log(e.ToString()); }
+	}
+
+	private void FreeKeyOn(bool on)
+	{
+		if (on == freeKeyOn || freeKey == null) return;
+		freeKeyOn = on;
+		freeKey.Clear();
+		if (on && Settings.FreeKey_ != string.Empty) freeKey.Add(Settings.FreeKey_, delegate
+		{
+			TogglePause();
+			Say(paused ? "Windows are free" : "Windows are held again");
+		});
+	}
+
+	private static string With(string text, string key) { return string.IsNullOrEmpty(key) ? text : text + "   (" + key + ")"; }
+
+	private void TileMenu(ToolStripItemCollection items)
+	{
+		if (!paused)
+		{
+			Item(items, With("Full screen / split", Settings.FullKey), false, delegate { FullOrSplit(); });
+			Item(items, With("Next size", Settings.SizeKey), false, delegate { NextSize(); });
+			Item(items, With("Swap places", Settings.SwapKey), false, delegate { Swap(); });
+		}
+		if (kept.ContainsKey(Showing())) Item(items, "Keep this arrangement for " + Settings.Label(Showing()), false, delegate { KeepIt(); });
+		if (Showing() != string.Empty) Item(items, "Reset " + Settings.Label(Showing()) + " to how it was", false, delegate { ResetIt(); });
+	}
+
+	private void KeepKey()
+	{
+		if (!kept.ContainsKey(Showing())) { Say("Nothing new to keep"); return; }
+		KeepIt();
+		Say("Kept for " + Settings.Label(Showing()));
+	}
+
+	private void ResetKey()
+	{
+		if (Showing() == string.Empty) return;
+		ResetIt();
+		Say(Settings.Label(Showing()) + " is back to how it was");
+	}
+
+	private void KeepIt()
+	{
+		File.WriteAllText(cfg.File_, cfg.ToText());
+		kept.Remove(Showing());
+	}
+
+	private void ResetIt()
+	{
+		string from = Path.Combine(DefaultDir, Showing() + ".ini");
+		if (File.Exists(from)) File.Copy(from, cfg.File_, true);
+		kept.Remove(Showing());
+		UseLayout();
+	}
+
+	// ---- Windows' own snapping ----
+
+	private bool snapOff;
+
+	// Windows would snap the window to the same edge and put its app picker on top. It's off only while one of Sliver's apps is in front.
+	private void WindowsSnap(bool on)
+	{
+		if (on != snapOff) return;
+		snapOff = !on;
+		bool wanted = true;
+		using (RegistryKey k = Registry.CurrentUser.OpenSubKey("Control Panel\\Desktop"))
+		{
+			if (k != null && (k.GetValue("WindowArrangementActive") ?? "1").ToString() == "0") wanted = false;   // The owner's own choice in Windows
+		}
+		if (!Native.SetSnap(on && wanted) && !snapTold) { snapTold = true; Settings.Log("Windows' own snapping can't be switched from here"); }
+	}
+
+	private bool snapTold;
+
+	// The maximize button of an app in a split does what the full screen key does.
+	private bool Maximized(IntPtr fg)
+	{
+		AppDef a = apps.FirstOrDefault(x => x.IsOpen && x.Hwnd == fg);
+		if (a == null || dragged != null || Native.MouseDown() || !Native.IsZoomed(fg) || a.Stack.Now != a.Space || a.Space.Front != a || !a.Stack.Rested(fg) || a.Stack.Mon == null || Tiles.OpenOn(cfg, a.Stack.Mon).Count < 2) return false;
+		Native.ShowWindow(fg, 4);
+		FullOrSplit();
+		return true;
+	}
+
+	// ---- the line you can drag ----
+
+	private void ShowGrips()
+	{
+		List<Line> lines = paused || cfg == null ? new List<Line>() : Tiles.Lines(cfg);
+		while (grips.Count < lines.Count) grips.Add(new Grip(this));
+		for (int i = 0; i < grips.Count; i++)
+		{
+			if (i < lines.Count) grips[i].Put(lines[i]);
+			else grips[i].Hide();
+		}
+	}
+
+	public Panes Panes { get { return panes; } }
+
+	public void Commit(Line line, float at)
+	{
+		Tiles.Move(cfg, line, at);
+		SaveSizes();
+		foreach (Stack s in line.Both) s.Arrange();
+		ShowGrips();
+	}
+
+	// Only the zone lines change. Everything else in the file stays as it is.
+	private void SaveSizes()
+	{
+		string name = Showing();
+		if (kept.ContainsKey(name)) { kept[name] = cfg.ToText(); return; }
+		try
+		{
+			var lines = File.ReadAllLines(cfg.File_).ToList();
+			int n = -1, at = -1;
+			var edits = new List<KeyValuePair<int, string>>();
+			var had = new Dictionary<int, int>();
+			var starts = new List<int>();
+			for (int i = 0; i < lines.Count; i++)
+			{
+				string l = lines[i].Trim().ToLowerInvariant();
+				if (l == "[monitor]") { n++; starts.Add(i); }
+				else if (l.StartsWith("zone") && l.Substring(4).TrimStart().StartsWith("=") && n >= 0) had[n] = i;
+			}
+			if (starts.Count != cfg.Stacks.Count) return;
+			for (n = starts.Count - 1; n >= 0; n--)
+			{
+				Stack s = cfg.Stacks[n];
+				if (had.TryGetValue(n, out at)) lines[at] = "zone = " + s.ZoneText;
+				else if (s.Share != Stack.Whole) lines.Insert(starts[n] + 1, "zone = " + s.ZoneText);
+			}
+			File.WriteAllLines(cfg.File_, lines.ToArray());
+		}
+		catch (Exception e) { Settings.Log(e.ToString()); }
+	}
+
+	// ---- keys ----
+
+	private Stack Mine()
+	{
+		Scan();
+		IntPtr fg = Native.GetForegroundWindow();
+		AppDef a = apps.FirstOrDefault(x => x.IsOpen && x.Hwnd == fg);
+		if (a != null) return a.Stack;
+		Mon m = Mon.All().FirstOrDefault(x => x.Bounds.Contains(Cursor.Position)) ?? Mon.All().First(x => x.Primary);
+		return Tiles.OpenOn(cfg, m).FirstOrDefault() ?? cfg.Stacks.FirstOrDefault(s => s.Open().Count > 0 && s.Now != null);
+	}
+
+	private void Uncover(Stack s)
+	{
+		if (!s.Covered) return;
+		foreach (Stack x in cfg.Stacks) if (x.Mon != null && s.Mon != null && x.Mon.DeviceName == s.Mon.DeviceName) x.Full = false;
+		s.Full = true;   // still full screen, now with the app you picked
+	}
+
+	private void FullOrSplit()
+	{
+		Stack s = Mine();
+		if (s == null || s.Now == null) return;
+		List<Stack> there = Tiles.OpenOn(cfg, s.Mon);
+		if (there.Any(x => x.Full))
+		{
+			foreach (Stack x in there) x.Full = false;
+			foreach (Stack x in there) x.Raise();
+			Glow_(s);
+			return;
+		}
+		if (there.Count > 1)
+		{
+			s.Full = true;
+			foreach (Stack x in there) if (x != s) x.Arrange();
+			s.Raise();
+			return;
+		}
+		// one zone with tabs: put the last two you used side by side
+		AppDef other = Behind(s);
+		if (other == null) { Say("Nothing to split with"); return; }
+		Land(other, Landing.Split(cfg, other, s.Mon, new RectangleF(50, 0, 50, 100), "Right half"), false);
+	}
+
+	private AppDef Behind(Stack s)
+	{
+		List<AppDef> open = s.Open();
+		AppDef found = null;
+		Native.EnumWindows(delegate(IntPtr h, IntPtr l)
+		{
+			AppDef a = open.FirstOrDefault(x => x.Hwnd == h);
+			if (a != null && a != s.Now.Front) { found = a; return false; }
+			return true;
+		}, IntPtr.Zero);
+		return found;
+	}
+
+	private Line LineOf(Stack s)
+	{
+		return Tiles.Lines(cfg).Where(l => l.Both.Contains(s)).OrderBy(l => l.Upright ? 0 : 1).FirstOrDefault();
+	}
+
+	private void NextSize()
+	{
+		Stack s = Mine();
+		if (s == null) return;
+		Line line = LineOf(s);
+		if (line == null) { FullOrSplit(); return; }
+		bool before = line.Before.Contains(s);
+		RectangleF r = s.Room;
+		float start = line.Upright ? (before ? r.Left : r.Right) : (before ? r.Top : r.Bottom), now = line.Upright ? r.Width : r.Height, lo, hi;
+		Tiles.Limits(line, out lo, out hi);
+		foreach (float want in Tiles.Stops.Where(x => x > now + 1).Concat(Tiles.Stops.Where(x => x < now - 1)))
+		{
+			float at = before ? start + want : start - want;
+			if (at < lo - 0.1f || at > hi + 0.1f) continue;
+			Commit(line, at);
+			Glow_(s);
+			return;
+		}
+	}
+
+	private void Swap()
+	{
+		Stack s = Mine();
+		Line line = s == null ? null : LineOf(s);
+		if (line == null) { Say("Nothing to swap with"); return; }
+		Exchange(s, (line.Before.Contains(s) ? line.After : line.Before)[0]);
+		Glow_(s);
+	}
+
+	private void Exchange(Stack a, Stack b)
+	{
+		RectangleF f = a.Fine; a.Fine = b.Fine; b.Fine = f;
+		bool r = a.Right; a.Right = b.Right; b.Right = r;
+		kept[Showing()] = cfg.ToText();
+		a.Arrange();
+		b.Arrange();
+		ShowGrips();
+	}
+
+	private void Glow_(Stack s) { if (s.Now != null && s.Now.Front != null && s.Now.Front.IsOpen) glow.Around(Tiles.Pixels(s.Mon.WorkingArea, s.Room), s.Now.Front.Color); }
+
+	private void Say(string text)
+	{
+		Mon m = Mon.All().FirstOrDefault(x => x.Bounds.Contains(Cursor.Position)) ?? Mon.All().First(x => x.Primary);
+		box.Say(text, m);
+	}
+
+	public void GripMenu(Line line, Point at)
+	{
+		var menu = new DarkMenu();
+		for (int i = 0; i < Tiles.Stops.Length; i++)
+		{
+			float stop = Tiles.Stops[i];
+			string first = line.Before[0].Now.Front.Name, second = line.After[0].Now.Front.Name;
+			Item(menu.Items, first + " " + Tiles.StopNames[i] + ", " + second + " " + Tiles.StopNames[4 - i], Tiles.Same(line.At, stop), delegate
+			{
+				float lo, hi;
+				Tiles.Limits(line, out lo, out hi);
+				Commit(line, Math.Max(lo, Math.Min(hi, stop)));
+			});
+		}
+		menu.Items.Add(new ToolStripSeparator());
+		Item(menu.Items, With("Swap places", Settings.SwapKey), false, delegate { Scan(); Exchange(line.Before[0], line.After[0]); });
+		foreach (Stack s in line.Both.ToList())
+		{
+			Stack z = s;
+			Item(menu.Items, With(z.Now.Front.Name + " full screen", Settings.FullKey), false, delegate { Activate(z.Now.Front); FullOrSplit(); });
+		}
+		menu.Items.Add(new ToolStripSeparator());
+		if (kept.ContainsKey(Showing())) Item(menu.Items, "Keep this arrangement for " + Settings.Label(Showing()), false, delegate { KeepIt(); });
+		Item(menu.Items, "Reset " + Settings.Label(Showing()) + " to how it was", false, delegate { ResetIt(); });
+		menu.Show(at);
+	}
+
+	// ---- dragging an app ----
+
+	private AppDef dragged;
+
+	private Rectangle from;
+
+	private Point grabbed;
+
+	private int kind;   // 0 not sure yet, 1 moving, 2 resizing
+
+	private Landing landing;
+
+	private bool loose;   // Shift was down a moment ago. Fingers rarely leave the key and the mouse at the same time
+
+	public void DragStarts(IntPtr h)
+	{
+		if (paused || cfg == null) return;
+		Scan();
+		dragged = apps.FirstOrDefault(a => a.Hwnd == h && h != IntPtr.Zero);
+		if (dragged == null) return;
+		from = Native.RectOf(h);
+		grabbed = Cursor.Position;
+		kind = 0;
+		landing = null;
+		loose = false;
+		watch.Start();
+	}
+
+	private void WatchDrag()
+	{
+		if (dragged == null) { watch.Stop(); return; }
+		Rectangle r = Native.RectOf(dragged.Hwnd);
+		if (kind == 0 && r != from) kind = r.Size == from.Size ? 1 : 2;
+		if (kind != 1) return;
+		Point p = Cursor.Position;
+		loose = Native.ShiftDown();
+		if (loose)
+		{
+			landing = null;
+			box.Say("Let go to leave it here", Mon.All().FirstOrDefault(x => x.Bounds.Contains(p)) ?? Mon.All()[0]);
+			return;
+		}
+		if (landing == null && Math.Abs(p.X - grabbed.X) + Math.Abs(p.Y - grabbed.Y) < 60) return;
+		landing = Find(p);
+		if (landing == null) box.Hide(); else box.Over(landing.Pixels, landing.Name, dragged.Color);
+	}
+
+	private Landing Find(Point p)
+	{
+		Mon m = Mon.All().FirstOrDefault(x => x.Bounds.Contains(p));
+		return m == null ? null : Landing.At(cfg, dragged, m, p);
+	}
+
+	public void DragEnds()
+	{
+		watch.Stop();
+		AppDef a = dragged;
+		dragged = null;
+		box.Hide();
+		if (a == null || paused || !Native.IsWindow(a.Hwnd)) return;
+		if (kind == 0 && Native.RectOf(a.Hwnd) != from) kind = Native.RectOf(a.Hwnd).Size == from.Size ? 1 : 2;
+		if (kind == 1)
+		{
+			if (loose || Native.ShiftDown())
+			{
+				a.Free = true;
+				if (a.Space.Front == a) a.Space.Front = null;
+				Scan();
+				foreach (Stack s in cfg.Stacks) if (s.Changed) { s.Arrange(); if (s.Mon != null && a.Stack == s) s.Raise(); }
+				Native.SetForegroundWindow(a.Hwnd);
+				ShowGrips();
+				return;
+			}
+			if (landing != null) { dragged = a; landing = Find(Cursor.Position); dragged = null; }
+			if (landing != null) { Land(a, landing, true); return; }
+			if (a.Free) return;
+		}
+		else if (kind == 2 && !a.Free)
+		{
+			// Its own edge was dragged. If that edge is on a line, the line moves there.
+			Rectangle now = Native.Seen(a.Hwnd), was = a.Stack.Area;
+			foreach (Line l in Tiles.Lines(cfg).Where(x => x.Both.Contains(a.Stack)))
+			{
+				bool before = l.Before.Contains(a.Stack);
+				int edge = l.Upright ? (before ? now.Right - was.Right : now.Left - was.Left) : (before ? now.Bottom - was.Bottom : now.Top - was.Top);
+				if (Math.Abs(edge) < 6) continue;
+				float lo, hi;
+				Tiles.Limits(l, out lo, out hi);
+				Commit(l, Math.Max(lo, Math.Min(hi, Tiles.Snap(l, l.At + edge * 100f / (l.Upright ? l.Mon.WorkingArea.Width : l.Mon.WorkingArea.Height)))));
+				return;
+			}
+		}
+		if (!a.Free) a.Stack.Arrange();
+	}
+
+	private void Land(AppDef a, Landing to, bool focus)
+	{
+		Stack old = a.Stack;
+		a.Free = false;
+		// Zones with nothing open would sit under the new arrangement, so their apps move in with a neighbor.
+		Stack home = to.Join;
+		if (home == null)
+		{
+			home = new Stack { All = cfg, Mon = to.Mon, Monitor = to.Mon.Role, TabWidth = cfg.TabWidth, NextSpace = string.Empty };
+			home.Spaces.Add(new Space { Stack = home, Name = a.Name });
+			home.Strip = new Strip(home, Activate, Show);
+			cfg.Stacks.Add(home);
+		}
+		if (home != old)
+		{
+			a.Space.Apps.Remove(a);
+			if (a.Space.Front == a) a.Space.Front = a.Space.Apps.FirstOrDefault(x => x.IsOpen);
+			Space space = home.Now ?? home.Spaces[0];
+			space.Apps.Add(a);
+			a.Space = space;
+		}
+		a.Space.Front = a;
+		home.Now = a.Space;
+		if (old.Now != null && old.Now.Front == null) old.Now = old.Spaces.FirstOrDefault(x => x.Front != null) ?? old.Now;
+		if (to.Join == null)
+		{
+			foreach (Stack s in cfg.Stacks) if (s.Mon != null && s.Mon.DeviceName == to.Mon.DeviceName) s.Full = false;
+			home.Fine = to.Spot;
+			home.Right = to.Spot.Left + to.Spot.Width / 2 > 50.5f;
+			foreach (var o in to.Others) { o.Key.Fine = o.Value; if (o.Value.Width < 99) o.Key.Right = o.Value.Left + o.Value.Width / 2 > 50.5f; }
+			foreach (Stack s in to.Folded) Fold(s, home);
+			foreach (Stack s in cfg.Stacks.Where(x => x != home && x.Mon != null && x.Mon.DeviceName == to.Mon.DeviceName && x.Open().Count == 0).ToList()) Fold(s, to.Others.Count > 0 ? to.Others[0].Key : home);
+		}
+		if (old != home && cfg.Stacks.Contains(old) && !old.Apps.Any()) Drop(old);
+		Scan();
+		kept[Showing()] = cfg.ToText();
+		SetHotkeys(false);
+		UpdateGameState();
+		foreach (Stack s in cfg.Stacks) if (s.Changed || s == home) s.Arrange();
+		foreach (Stack s in Tiles.OpenOn(cfg, to.Mon)) if (s != home) s.Raise();
+		if (old != home && cfg.Stacks.Contains(old)) old.Raise();
+		home.Raise();
+		if (focus) Native.SetForegroundWindow(a.Hwnd);
+		seen = Native.GetForegroundWindow();
+		ShowGrips();
+	}
+
+	private void Fold(Stack s, Stack into)
+	{
+		if (s == into) return;
+		Space space = into.Now ?? into.Spaces[0];
+		foreach (AppDef a in s.Apps.ToList()) { a.Space = space; space.Apps.Add(a); }
+		foreach (Space w in s.Spaces) w.Apps.Clear();
+		Drop(s);
+	}
+
+	private void Drop(Stack s)
+	{
+		s.Hide();
+		s.Dispose();
+		waiting.Remove(s);
+		cfg.Stacks.Remove(s);
+	}
+}
+
+// A window that never takes the focus and that screen capture can't see
+internal abstract class Ghost : Form
+{
+	protected override bool ShowWithoutActivation { get { return true; } }
+
+	protected virtual int Extra { get { return 0; } }
+
+	protected override CreateParams CreateParams
+	{
+		get
+		{
+			CreateParams p = base.CreateParams;
+			p.ExStyle = (p.ExStyle & -262145) | 0x8000000 | 0x80 | Extra;
+			return p;
+		}
+	}
+
+	protected Ghost()
+	{
+		FormBorderStyle = FormBorderStyle.None;
+		StartPosition = FormStartPosition.Manual;
+		AutoScaleMode = AutoScaleMode.None;
+		ShowInTaskbar = false;
+		SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+	}
+
+	protected override void WndProc(ref Message m)
+	{
+		if (m.Msg == 33) m.Result = new IntPtr(3); else base.WndProc(ref m);
+	}
+
+	protected void Rise(Rectangle r)
+	{
+		Bounds = r;
+		if (!Visible) Show();
+		Bounds = r;
+		Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 19u);
+		Native.SetWindowDisplayAffinity(Handle, 0x11u);
+	}
+
+	protected static float Zoom(Rectangle r) { return Math.Max(1f, Native.ScaleAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2))); }
+}
+
+// The line itself. Drag it, double-click it for halves, right-click it for sizes.
+internal class Grip : Ghost
+{
+	private static readonly Color Back = Color.FromArgb(24, 24, 37), Lit = Gfx.Hex("#FAB387");
+
+	private readonly Manager boss;
+
+	private Line line;
+
+	private bool hot, down;
+
+	private Point start;
+
+	public Grip(Manager boss)
+	{
+		this.boss = boss;
+		Text = "Sliver line";
+		BackColor = Back;
+	}
+
+	public void Put(Line l)
+	{
+		if (down) return;
+		line = l;
+		Cursor = l.Upright ? Cursors.SizeWE : Cursors.SizeNS;
+		Rectangle r = l.Bar;
+		if (!Visible) { Bounds = r; Show(); }
+		hot = r.Contains(Cursor.Position) && hot;
+		// Right above the apps it sits between, so any other window still covers it
+		var apps = new HashSet<IntPtr>(l.Both.Select(s => s.Now.Front.Hwnd));
+		IntPtr first = IntPtr.Zero, above = IntPtr.Zero;
+		Native.EnumWindows(delegate(IntPtr h, IntPtr x)
+		{
+			if (apps.Contains(h)) { first = h; return false; }
+			if (h != Handle && Native.IsWindowVisible(h)) above = h;
+			return true;
+		}, IntPtr.Zero);
+		if (first == IntPtr.Zero || above != IntPtr.Zero && Native.OnTop(above)) above = IntPtr.Zero;
+		Native.SetWindowPos(Handle, above, r.X, r.Y, r.Width, r.Height, 0x250u);
+		Invalidate();
+	}
+
+	protected override void OnPaint(PaintEventArgs e)
+	{
+		Graphics g = e.Graphics;
+		g.Clear(hot || down ? Gfx.Mix(Back, Lit, 0.35f) : Back);
+		if (line == null) return;
+		g.SmoothingMode = SmoothingMode.AntiAlias;
+		float z = Zoom(Bounds), thick = Math.Max(3f, Math.Min(Width, Height) * 0.5f), len = Math.Min(Math.Max(Width, Height) * 0.5f, (hot || down ? 90 : 54) * z);
+		RectangleF bar = line.Upright ? new RectangleF((Width - thick) / 2f, (Height - len) / 2f, thick, len) : new RectangleF((Width - len) / 2f, (Height - thick) / 2f, len, thick);
+		using (GraphicsPath p = Gfx.Round(bar, thick / 2f))
+		using (var b = new SolidBrush(hot || down ? Lit : Gfx.Hex("#7F849C"))) g.FillPath(b, p);
+	}
+
+	protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hot = true; Invalidate(); }
+
+	protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = false; Invalidate(); }
+
+	protected override void OnMouseDown(MouseEventArgs e)
+	{
+		base.OnMouseDown(e);
+		if (e.Button != MouseButtons.Left || line == null) return;
+		if (e.Clicks > 1)
+		{
+			down = false;
+			boss.Panes.Cancel();
+			float lo, hi;
+			Tiles.Limits(line, out lo, out hi);
+			float a = line.Before.Max(s => line.Upright ? s.Room.Left : s.Room.Top), b = line.After.Min(s => line.Upright ? s.Room.Right : s.Room.Bottom);
+			boss.Commit(line, Math.Max(lo, Math.Min(hi, (a + b) / 2)));
+			return;
+		}
+		down = true;
+		start = Cursor.Position;
+		Capture = true;
+		Invalidate();
+	}
+
+	protected override void OnMouseMove(MouseEventArgs e)
+	{
+		base.OnMouseMove(e);
+		if (!down) return;
+		Point p = Cursor.Position;
+		if (!boss.Panes.Active)
+		{
+			if (Math.Abs(p.X - start.X) + Math.Abs(p.Y - start.Y) < 4) return;
+			boss.Panes.Begin(line);
+		}
+		boss.Panes.To(p, start, Native.ShiftDown());
+	}
+
+	protected override void OnMouseUp(MouseEventArgs e)
+	{
+		base.OnMouseUp(e);
+		if (e.Button == MouseButtons.Right && line != null && !down) { boss.GripMenu(line, Cursor.Position); return; }
+		if (!down) return;
+		down = false;
+		Capture = false;
+		Invalidate();
+		if (!boss.Panes.Active) return;
+		Line l = line;
+		float at = boss.Panes.Target;
+		boss.Panes.Settle();
+		boss.Commit(l, at);
+	}
+
+	protected override void OnMouseCaptureChanged(EventArgs e)
+	{
+		base.OnMouseCaptureChanged(e);
+		if (down && !Capture) { down = false; boss.Panes.Cancel(); Invalidate(); }
+	}
+}
+
+// What you see while dragging the line: calm panels with the app's icon and size instead of apps redrawing themselves.
+internal class Panes : Ghost
+{
+	private class Pane { public Stack Stack; public RectangleF Room; public bool Before; public Image Icon; public Color Color; public string Name; }
+
+	private readonly Timer move = new Timer { Interval = 10 };
+
+	private readonly Timer fade = new Timer { Interval = 15 };
+
+	private readonly List<Pane> list = new List<Pane>();
+
+	private Line line;
+
+	private float now, lo, hi;
+
+	private DateTime left;
+
+	private readonly Stopwatch clock = Stopwatch.StartNew();
+
+	public float Target;
+
+	public bool Active { get { return line != null; } }
+
+	protected override int Extra { get { return 0x20 | 0x80000 | 8; } }
+
+	public Panes()
+	{
+		Text = "Sliver sizes";
+		BackColor = Gfx.Dark;
+		move.Tick += delegate { Step(); };
+		fade.Tick += delegate
+		{
+			double t = (DateTime.UtcNow - left).TotalMilliseconds - 110;   // the apps get a moment to redraw behind it
+			if (t > 130) { fade.Stop(); Hide(); Clear(); return; }
+			if (t > 0) Opacity = 0.96 * (1 - t / 130);
+		};
+	}
+
+	private void Clear() { foreach (Pane p in list) if (p.Icon != null) p.Icon.Dispose(); list.Clear(); }
+
+	public void Begin(Line l)
+	{
+		fade.Stop();
+		Clear();
+		Tiles.Limits(l, out lo, out hi);
+		Target = now = l.At;
+		Rectangle w = l.Mon.WorkingArea;
+		float z = Zoom(w);
+		foreach (Stack s in l.Both)
+		{
+			AppDef a = s.Now.Front;
+			list.Add(new Pane { Stack = s, Room = s.Room, Before = l.Before.Contains(s), Icon = Native.IconOf(a.Hwnd, (int)(56 * z)), Color = a.Color, Name = a.Name });
+		}
+		line = l;
+		RectangleF all = list.Select(p => p.Room).Aggregate(RectangleF.Union);
+		Opacity = 0.96;
+		Rise(Tiles.Pixels(w, all));
+	}
+
+	public void To(Point p, Point start, bool exact)
+	{
+		if (line == null) return;
+		Rectangle w = line.Mon.WorkingArea;
+		float size = line.Upright ? w.Width : w.Height;
+		float at = line.At + (line.Upright ? p.X - start.X : p.Y - start.Y) * 100f / size;
+		if (!exact)
+		{
+			float stop = Tiles.Snap(line, at);
+			if (stop >= lo && stop <= hi) at = stop;
+		}
+		Target = Math.Max(lo, Math.Min(hi, at));
+		if (!move.Enabled) { clock.Restart(); move.Start(); }
+		else if (clock.ElapsedMilliseconds >= 7) Step();   // a fast mouse sends so much that the timer would never get its turn
+	}
+
+	private void Step()
+	{
+		if (line == null) { move.Stop(); return; }
+		float gap = Target - now;
+		if (Math.Abs(gap) < 0.02f) { if (now != Target) { now = Target; Invalidate(); Update(); } move.Stop(); return; }
+		now += gap * (1 - (float)Math.Exp(-Math.Max(4, clock.ElapsedMilliseconds) / 16.0));
+		clock.Restart();
+		Invalidate();
+		Update();
+	}
+
+	public void Settle()
+	{
+		move.Stop();
+		now = Target;
+		Invalidate();
+		Update();
+		line = null;
+		left = DateTime.UtcNow;
+		fade.Start();
+	}
+
+	public void Cancel()
+	{
+		move.Stop();
+		line = null;
+		if (Visible) Hide();
+	}
+
+	protected override void OnPaint(PaintEventArgs e)
+	{
+		Graphics g = e.Graphics;
+		g.Clear(Gfx.Dark);
+		if (list.Count == 0) return;
+		Line l = line ?? last;
+		if (l == null) return;
+		last = l;
+		Rectangle w = l.Mon.WorkingArea;
+		float z = Zoom(w);
+		g.TextRenderingHint = TextRenderingHint.AntiAlias;
+		using (var big = new Font("Segoe UI Semibold", 34 * z, FontStyle.Regular, GraphicsUnit.Pixel))
+		using (var small = new Font("Segoe UI", 17 * z, FontStyle.Regular, GraphicsUnit.Pixel))
+		using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter })
+		foreach (Pane p in list)
+		{
+			RectangleF r = p.Room;
+			r = l.Upright ? RectangleF.FromLTRB(p.Before ? r.Left : now, r.Top, p.Before ? now : r.Right, r.Bottom) : RectangleF.FromLTRB(r.Left, p.Before ? r.Top : now, r.Right, p.Before ? now : r.Bottom);
+			Rectangle q = Tiles.Pixels(w, r);
+			q.Offset(-Left, -Top);
+			q.Inflate(-(int)(4 * z), -(int)(4 * z));
+			if (q.Width < 20 || q.Height < 20) continue;
+			Color fill = Gfx.Mix(Gfx.Base, p.Color, 0.14f);
+			float rad = 14 * z;
+			g.SmoothingMode = SmoothingMode.None;   // big flat areas without smoothing keep this quick
+			using (var b = new SolidBrush(fill))
+			{
+				g.FillRectangle(b, q.X + rad, q.Y, q.Width - 2 * rad, q.Height);
+				g.FillRectangle(b, q.X, q.Y + rad, q.Width, q.Height - 2 * rad);
+				g.SmoothingMode = SmoothingMode.AntiAlias;
+				foreach (PointF c in new[] { new PointF(q.X, q.Y), new PointF(q.Right - 2 * rad, q.Y), new PointF(q.X, q.Bottom - 2 * rad), new PointF(q.Right - 2 * rad, q.Bottom - 2 * rad) }) g.FillEllipse(b, c.X, c.Y, 2 * rad, 2 * rad);
+			}
+			using (GraphicsPath path = Gfx.Round(new RectangleF(q.X + 1, q.Y + 1, q.Width - 2, q.Height - 2), rad))
+			using (var pen = new Pen(p.Color, 2 * z)) g.DrawPath(pen, path);
+			float mx = q.X + q.Width / 2f, y = q.Y + q.Height / 2f - 78 * z, ic = 56 * z;
+			if (p.Icon != null) g.DrawImage(p.Icon, mx - ic / 2, y, ic, ic);
+			using (var b = new SolidBrush(p.Color)) g.DrawString(Tiles.NameOf(l.Upright ? r.Width : r.Height), big, b, new RectangleF(q.X, y + ic + 10 * z, q.Width, 50 * z), mid);
+			using (var b = new SolidBrush(Gfx.Text)) g.DrawString(p.Name, small, b, new RectangleF(q.X, y + ic + 58 * z, q.Width, 30 * z), mid);
+		}
+	}
+
+	private Line last;
+
+	protected override void Dispose(bool all) { move.Dispose(); fade.Dispose(); base.Dispose(all); }
+}
+
+// Shows where a dragged app will land. Also used for a short message.
+internal class DropBox : Ghost
+{
+	private readonly Timer glide = new Timer { Interval = 10 };
+
+	private readonly Timer away = new Timer { Interval = 1300 };
+
+	private RectangleF now;
+
+	private Rectangle want;
+
+	private string label = string.Empty;
+
+	private Color color = Gfx.Accent;
+
+	private bool note;
+
+	protected override int Extra { get { return 0x20 | 0x80000 | 8; } }
+
+	public DropBox()
+	{
+		Text = "Sliver drop";
+		BackColor = Gfx.Dark;
+		glide.Tick += delegate
+		{
+			RectangleF t = want;
+			now = new RectangleF(now.X + (t.X - now.X) * 0.38f, now.Y + (t.Y - now.Y) * 0.38f, now.Width + (t.Width - now.Width) * 0.38f, now.Height + (t.Height - now.Height) * 0.38f);
+			if (Math.Abs(now.X - t.X) + Math.Abs(now.Y - t.Y) + Math.Abs(now.Width - t.Width) + Math.Abs(now.Height - t.Height) < 3) { now = t; glide.Stop(); }
+			Bounds = Rectangle.Round(now);
+			Update();
+		};
+		away.Tick += delegate { Hide(); };
+	}
+
+	public new void Hide()
+	{
+		glide.Stop();
+		away.Stop();
+		if (Visible) base.Hide();
+	}
+
+	public void Over(Rectangle r, string text, Color c)
+	{
+		if (Visible && !note && r == want && text == label) return;
+		away.Stop();
+		bool fresh = !Visible || note;
+		note = false;
+		want = r;
+		label = text;
+		color = c;
+		if (fresh)
+		{
+			now = RectangleF.Inflate(r, -r.Width * 0.08f, -r.Height * 0.08f);
+			Opacity = 0.72;
+			Rise(Rectangle.Round(now));
+		}
+		Invalidate();
+		glide.Start();
+	}
+
+	public void Say(string text, Mon m)
+	{
+		if (Visible && note && text == label) { away.Stop(); away.Start(); return; }
+		glide.Stop();
+		note = true;
+		label = text;
+		color = Gfx.Hex("#FAB387");
+		Rectangle w = m.WorkingArea;
+		float z = Zoom(w);
+		int wide = (int)(360 * z), tall = (int)(64 * z);
+		Opacity = 0.95;
+		Rise(new Rectangle(w.X + (w.Width - wide) / 2, w.Bottom - tall - (int)(90 * z), wide, tall));
+		Invalidate();
+		away.Stop();
+		away.Start();
+	}
+
+	protected override void OnPaint(PaintEventArgs e)
+	{
+		Graphics g = e.Graphics;
+		float z = Zoom(Bounds);
+		g.Clear(Gfx.Mix(Gfx.Dark, color, note ? 0.06f : 0.22f));
+		using (var pen = new Pen(color, (note ? 2 : 4) * z) { Alignment = PenAlignment.Inset }) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+		g.TextRenderingHint = TextRenderingHint.AntiAlias;
+		using (var f = new Font("Segoe UI Semibold", (note ? 20 : 30) * z, FontStyle.Regular, GraphicsUnit.Pixel))
+		using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+		using (var b = new SolidBrush(note ? Gfx.Text : Color.White)) g.DrawString(label, f, b, new RectangleF(0, 0, Width, Height), mid);
+	}
+
+	protected override void Dispose(bool all) { glide.Dispose(); away.Dispose(); base.Dispose(all); }
+}
