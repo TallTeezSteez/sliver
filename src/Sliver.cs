@@ -2,6 +2,8 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 3.3: updates load by themselves. A new version waits as Sliver.new.exe; Sliver swaps it in when it starts, or within a few seconds while it's running.
+//      The old one goes to _archive, and an arrangement you made by hand is still there after.
 // 3.2: an app dropped in a corner stays a quarter, even when the space next to it is empty. An app alone on a screen can be dropped on a half or a quarter too.
 //      The line comes up the moment the mouse is near it, even with a game open or right after a click.
 // 3.1: a new logo, a light theme, the line between apps shows only when the mouse is on it, apps touch, the tabs sit in front of the apps' resize edges,
@@ -34,7 +36,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyVersion("3.3.0.0")]
 
 internal static class Program
 {
@@ -42,6 +44,7 @@ internal static class Program
 	private static void Main()
 	{
 		bool createdNew;
+		if (Updater.OpenedByHand) { Updater.Install(); return; }
 		using (new Mutex(true, "Sliver.SingleInstance", out createdNew))
 		{
 			if (!createdNew)
@@ -49,7 +52,7 @@ internal static class Program
 				Native.AllowSetForegroundWindow(-1);
 				Native.PostMessage(new IntPtr(65535), Native.OpenSettingsMessage, IntPtr.Zero, IntPtr.Zero);
 			}
-			else
+			else if (!Updater.Ready || !Updater.Swap())
 			{
 				try
 				{
@@ -79,6 +82,105 @@ internal static class Program
 				}
 			}
 		}
+		if (Updater.Restart) Updater.Start();
+	}
+}
+
+// A new version is put next to Sliver.exe as Sliver.new.exe. Windows lets a running program be renamed, so Sliver can swap itself.
+internal static class Updater
+{
+	private static readonly string Exe = Path.Combine(Settings.Dir, "Sliver.exe"), Next = Path.Combine(Settings.Dir, "Sliver.new.exe"), Notes = Path.Combine(Settings.Dir, "Sliver.resume.txt");
+
+	public static bool Restart;   // start the new one once this one has closed
+
+	// Someone double-clicked Sliver.new.exe itself
+	public static bool OpenedByHand { get { return string.Equals(Path.GetFileName(Application.ExecutablePath), "Sliver.new.exe", StringComparison.OrdinalIgnoreCase); } }
+
+	// There, and all of it: half a copy doesn't have a readable name yet
+	public static bool Ready
+	{
+		get
+		{
+			try
+			{
+				if (!File.Exists(Next)) return false;
+				using (File.Open(Next, FileMode.Open, FileAccess.Read, FileShare.None)) { }   // nobody is still writing it
+				return AssemblyName.GetAssemblyName(Next) != null;
+			}
+			catch (Exception) { return false; }
+		}
+	}
+
+	public static bool Swap()
+	{
+		string old = null;
+		try
+		{
+			if (File.Exists(Exe))
+			{
+				string dir = Path.Combine(Settings.Dir, "_archive");
+				Directory.CreateDirectory(dir);
+				string to = Path.Combine(dir, DateTime.Now.ToString("yyyy-MM-dd HHmmss") + " Sliver.exe");
+				Move(Exe, to);
+				old = to;
+			}
+			Move(Next, Exe);
+			Settings.Log("Updated. The old version is " + old);
+			Restart = true;
+			return true;
+		}
+		catch (Exception e)
+		{
+			Settings.Log("The update didn't go in: " + e);
+			try { if (old != null && !File.Exists(Exe)) File.Move(old, Exe); } catch (Exception e2) { Settings.Log(e2.ToString()); }
+			return false;
+		}
+	}
+
+	private static void Move(string from, string to)
+	{
+		for (int i = 0; ; i++)
+		{
+			try { File.Move(from, to); return; }
+			catch (IOException) { if (i == 15) throw; Thread.Sleep(200); }
+			catch (UnauthorizedAccessException) { if (i == 15) throw; Thread.Sleep(200); }
+		}
+	}
+
+	public static void Install()
+	{
+		foreach (Process p in Process.GetProcessesByName("Sliver")) try { p.Kill(); p.WaitForExit(4000); } catch (Exception e) { Settings.Log(e.ToString()); }
+		if (Swap()) Start();
+	}
+
+	public static void Start()
+	{
+		try { Process.Start(new ProcessStartInfo(Exe) { WorkingDirectory = Settings.Dir, UseShellExecute = false }); }
+		catch (Exception e) { Settings.Log(e.ToString()); }
+	}
+
+	// What was dragged by hand and not kept yet, so an update doesn't undo it
+	public static void Leave(Dictionary<string, string> kept)
+	{
+		if (kept.Count == 0) return;
+		try { File.WriteAllText(Notes, string.Concat(kept.Select(k => "\u0001" + k.Key + "\u0002" + k.Value).ToArray())); }
+		catch (Exception e) { Settings.Log(e.ToString()); }
+	}
+
+	public static void PickUp(Dictionary<string, string> kept)
+	{
+		try
+		{
+			if (!File.Exists(Notes)) return;
+			if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(Notes)).TotalSeconds < 60)
+				foreach (string part in File.ReadAllText(Notes).Split(new[] { '\u0001' }, StringSplitOptions.RemoveEmptyEntries))
+				{
+					int cut = part.IndexOf('\u0002');
+					if (cut >= 0) kept[part.Substring(0, cut)] = part.Substring(cut + 1);
+				}
+			File.Delete(Notes);
+		}
+		catch (Exception e) { Settings.Log(e.ToString()); }
 	}
 }
 
@@ -945,6 +1047,7 @@ internal partial class Manager : ApplicationContext
 			}
 		};
 		tray.Visible = true;
+		Updater.PickUp(kept);
 		LoadSettings();
 		onForeground = delegate
 		{
@@ -971,9 +1074,11 @@ internal partial class Manager : ApplicationContext
 				}
 			}
 		};
+		update.Tick += delegate { if (CanUpdate()) Update(); };
+		update.Start();
 		SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
 		SystemEvents.UserPreferenceChanged += OnLookChanged;
-		Settings.Log("Started. Monitors: " + string.Join("; ", (from s in Mon.All()
+		Settings.Log("Started " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2) + ". Monitors: " + string.Join("; ", (from s in Mon.All()
 			select s.DeviceName + " " + s.Bounds).ToArray()) + ". Stacks: " + string.Join("; ", cfg.Stacks.Select((Stack s) => ((s.Mon != null) ? s.Mon.DeviceName : "no monitor") + " " + string.Join(", ", (from a in s.Open()
 			select a.Name).ToArray())).ToArray()));
 		if (cfg.FirstRun)
@@ -1644,8 +1749,25 @@ internal partial class Manager : ApplicationContext
 		tray.ShowBalloonTip(3000, "Sliver", text, ToolTipIcon.Info);
 	}
 
+	private readonly Timer update = new Timer { Interval = 3000 };
+
+	// Not in the middle of something: a game, a drag, an open settings window, or windows that were let go
+	private bool CanUpdate()
+	{
+		return !paused && !gameUp && borrowed == null && !mouseUp.Enabled && !Native.MouseDown() && !apps.Any(a => a.Free)
+			&& (window == null || window.IsDisposed || !window.Visible) && Updater.Ready;
+	}
+
+	private void Update()
+	{
+		if (!Updater.Swap()) { update.Stop(); return; }   // it tries again at the next start
+		Updater.Leave(kept);
+		Quit();
+	}
+
 	private void Quit()
 	{
+		update.Stop();
 		poll.Stop();
 		mouseUp.Stop();
 		SetHotkeys(false);
@@ -4305,7 +4427,7 @@ internal class SettingsWindow : Form
 		y = Rows(left, y, wide, new[]
 		{
 			new Line_("Start with Windows", null, start),
-			new Line_("Version " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2), "Layout files, the log and older versions", folder)
+			new Line_("Version " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2), "New versions load by themselves", folder)
 		});
 		return y;
 	}
