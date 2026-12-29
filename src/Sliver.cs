@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 3.4: a dropped app that slides back to its old place gets put in the new one right away.
 // 3.3: updates load by themselves. A new version waits as Sliver.new.exe; Sliver swaps it in when it starts, or within a few seconds while it's running.
 //      The old one goes to _archive, and an arrangement you made by hand is still there after.
 // 3.2: an app dropped in a corner stays a quarter, even when the space next to it is empty. An app alone on a screen can be dropped on a half or a quarter too.
@@ -36,7 +37,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("3.3.0.0")]
+[assembly: AssemblyVersion("3.4.0.0")]
 
 internal static class Program
 {
@@ -741,7 +742,9 @@ internal class Stack
 
 	private string lastState = string.Empty;
 
-	private int retries;
+	private int retries, again;
+
+	private Rectangle spot;   // where its windows were just put
 
 	private readonly Timer settle = new Timer
 	{
@@ -769,6 +772,7 @@ internal class Stack
 		settle.Tick += delegate
 		{
 			settle.Stop();
+			if (!Native.MouseDown() && Missed() && again++ < 3) { Place(); return; }
 			if (Now != null && Now.Front != null && !Native.MouseDown() && InTheWay().Count != 0 && retries++ < 5)
 			{
 				Place();
@@ -814,7 +818,20 @@ internal class Stack
 	public void Arrange()
 	{
 		retries = 0;
+		again = 0;
 		Place();
+	}
+
+	// A window that was just dropped can slide back to where it came from while it's being placed. One that's only bigger has a smallest size, that's fine.
+	private bool Missed()
+	{
+		if (Covered || Now == null || Now.Front == null || !Now.Front.IsOpen || spot.IsEmpty) return false;
+		return Open().Any(delegate(AppDef a)
+		{
+			if (Native.IsIconic(a.Hwnd) || Native.CoversMonitor(a.Hwnd)) return false;
+			Rectangle at = Native.Seen(a.Hwnd);
+			return Math.Abs(at.X - spot.X) > 12 || Math.Abs(at.Y - spot.Y) > 12 || at.Width < spot.Width - 12 || at.Height < spot.Height - 12;
+		});
 	}
 
 	public void Hide()
@@ -921,6 +938,7 @@ internal class Stack
 		Space now = Now;
 		AppDef first = Now.Front;
 		IntPtr hwnd = first.Hwnd;
+		spot = r;
 		Native.Place(hwnd, r, IntPtr.Zero);
 		if (Now != now || now.Front != first) return;   // it moved on while the window was being placed. The next look finishes it
 		List<IntPtr> list = InTheWay();
