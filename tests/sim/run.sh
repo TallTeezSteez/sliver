@@ -11,7 +11,7 @@ X(){ DISPLAY=$D xdotool "$@"; }
 G(){ (W wine "$@" >/dev/null 2>&1 &); }
 key(){ W wine "C:\\t\\sl\\Layouts\\$1.exe" >/dev/null 2>&1; sleep 4; }
 drag(){ X mousemove $1 $2; sleep .2; X mousedown 1; sleep .15; for i in 1 2 3 4 5 6 7 8; do X mousemove $(($1+($3-$1)*i/8)) $(($2+($4-$2)*i/8)); sleep .05; done; sleep .5; X mouseup 1; sleep 1.7; }
-is(){ local got; got=$(cut -d' ' -f2,3 "$T/$2.txt" 2>/dev/null); if [ "$got" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: $2 is at '$got', should be '$3'"; bad=1; fi; }
+is(){ local got i; for i in 1 2 3 4 5; do got=$(cut -d' ' -f2,3 "$T/$2.txt" 2>/dev/null); [ -n "$got" ] && break; sleep .1; done; if [ "$got" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: $2 is at '$got', should be '$3'"; for a in "t3 code" claude chatgpt brave discord obs64; do echo "        $a: $(cat "$T/$a.txt")"; done; bad=1; fi; }
 
 Xvfb $D -screen 0 2600x1500x24 >/dev/null 2>&1 & xv=$!; sleep 2; DISPLAY=$D openbox >/dev/null 2>&1 & sleep 1
 trap 'W wineserver -k; kill $xv' EXIT

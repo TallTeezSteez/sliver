@@ -1,5 +1,6 @@
 # Changelog
 
+- **3.4** A dropped app that slides back to its old place gets put in the new one right away.
 - **3.3** Updates itself: a new version put next to it as `Sliver.new.exe` is swapped in at the next start, or within a few seconds while running.
 - **3.2** An app dropped in a corner stays a quarter. An app alone on a screen can go to a half or a quarter. The line between apps comes up right away, even with a game open.
 - **3.1** Settings in three pages, dark and light theme, new logo, the line between apps hides until the mouse is on it.
