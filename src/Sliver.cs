@@ -2,6 +2,7 @@
 // The windows of a zone sit on top of each other beside a thin strip that has a tab for each app.
 // A layout is a full set of zones (Layouts\\Coding.ini and so on). Layouts\\current.txt says which one is on. No layout: Sliver.ini.
 // 1.3 was recovered from Sliver.exe on 2026-12-26 after its source went missing. 2.0 added zones, layouts, and putting moved windows back.
+// 3.5: looks on GitHub for a new version, by itself every hour or with the button in settings, and switches to it.
 // 3.4: a dropped app that slides back to its old place gets put in the new one right away.
 // 3.3: updates load by themselves. A new version waits as Sliver.new.exe; Sliver swaps it in when it starts, or within a few seconds while it's running.
 //      The old one goes to _archive, and an arrangement you made by hand is still there after.
@@ -29,15 +30,17 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyVersion("3.4.0.0")]
+[assembly: AssemblyVersion("3.5.0.0")]
 
 internal static class Program
 {
@@ -93,6 +96,19 @@ internal static class Updater
 	private static readonly string Exe = Path.Combine(Settings.Dir, "Sliver.exe"), Next = Path.Combine(Settings.Dir, "Sliver.new.exe"), Notes = Path.Combine(Settings.Dir, "Sliver.resume.txt");
 
 	public static bool Restart;   // start the new one once this one has closed
+
+	public static string Then = string.Empty;   // what the new one does first: "settings" opens the settings again, "tip" says it was updated
+
+	public static string First { get { return Environment.GetCommandLineArgs().Skip(1).FirstOrDefault() ?? string.Empty; } }
+
+	// The version of the file that's waiting, if there is one
+	public static Version Waiting { get { return Ready ? AssemblyName.GetAssemblyName(Next).Version : null; } }
+
+	public static void Bring(string file)
+	{
+		File.Delete(Next);
+		File.Move(file, Next);
+	}
 
 	// Someone double-clicked Sliver.new.exe itself
 	public static bool OpenedByHand { get { return string.Equals(Path.GetFileName(Application.ExecutablePath), "Sliver.new.exe", StringComparison.OrdinalIgnoreCase); } }
@@ -156,7 +172,7 @@ internal static class Updater
 
 	public static void Start()
 	{
-		try { Process.Start(new ProcessStartInfo(Exe) { WorkingDirectory = Settings.Dir, UseShellExecute = false }); }
+		try { Process.Start(new ProcessStartInfo(Exe, Then) { WorkingDirectory = Settings.Dir, UseShellExecute = false }); }
 		catch (Exception e) { Settings.Log(e.ToString()); }
 	}
 
@@ -182,6 +198,107 @@ internal static class Updater
 			File.Delete(Notes);
 		}
 		catch (Exception e) { Settings.Log(e.ToString()); }
+	}
+}
+
+// Looks for a new version on GitHub. This is the only thing in Sliver that uses the internet, and it only asks: nothing about this computer is sent.
+internal static class Online
+{
+#if TEST
+	private static readonly string Site = Environment.GetEnvironmentVariable("SLIVER_SITE") ?? "http://127.0.0.1:1";
+#else
+	private const string Site = "https://github.com/TallTeezSteez/sliver/releases";
+#endif
+
+	public static readonly Version Mine = Assembly.GetExecutingAssembly().GetName().Version;
+
+	public static string State = Updater.First == string.Empty ? "Not checked yet" : "Just updated";
+
+	public static bool Busy;
+
+	public static event Action Changed = delegate { };
+
+	private static readonly string Part = Path.Combine(Settings.Dir, "Sliver.download");
+
+	private static void Tell(string state) { State = state; Changed(); }
+
+	// "then" gets true when a newer version is ready next to this one. Everything it says and does happens on the main thread.
+	public static void Look(Action<bool> then)
+	{
+		if (Busy) return;
+		Busy = true;
+		Tell("Looking for a new version\u2026");
+		SynchronizationContext main = SynchronizationContext.Current;
+		ThreadPool.QueueUserWorkItem(delegate
+		{
+			bool found = false;
+			string said;
+			try
+			{
+				Version newest = Newest();
+				if (newest == null || newest.CompareTo(Short(Mine)) <= 0) said = "You have the newest version. Checked at " + DateTime.Now.ToString("t");
+				else
+				{
+					main.Post(delegate { Tell("Getting version " + newest + "\u2026"); }, null);
+					Version have = Updater.Waiting;
+					if (have == null || Short(have).CompareTo(newest) != 0) Get(newest);
+					said = "Version " + newest + " is ready. It loads when you close this window";
+					found = true;
+				}
+			}
+			catch (Exception e)
+			{
+				Settings.Log("Looking for a new version: " + e.Message);
+				try { File.Delete(Part); } catch (Exception) { }
+				said = e is WebException ? "Couldn't reach GitHub. Try again in a bit" : "Couldn't get the new version. Details are in Sliver.log";
+			}
+			main.Post(delegate
+			{
+				Busy = false;
+				Tell(said);
+				then(found);
+			}, null);
+		});
+	}
+
+	private static Version Short(Version v) { return new Version(v.Major, v.Minor); }
+
+	private static HttpWebRequest Ask(string address)
+	{
+		ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;   // TLS 1.2, which GitHub needs
+		var ask = (HttpWebRequest)WebRequest.Create(address);
+		ask.UserAgent = "Sliver";
+		ask.Timeout = 20000;
+		ask.ReadWriteTimeout = 20000;
+		if (ask.Proxy != null) ask.Proxy.Credentials = CredentialCache.DefaultCredentials;   // some offices need it
+		return ask;
+	}
+
+	// GitHub sends "latest" on to the page of the newest release, and that address ends in its version
+	private static Version Newest()
+	{
+		HttpWebRequest ask = Ask(Site + "/latest");
+		ask.AllowAutoRedirect = false;
+		using (WebResponse answer = ask.GetResponse())
+		{
+			Match m = Regex.Match(answer.Headers["Location"] ?? string.Empty, @"/tag/v(\d+\.\d+)$");
+			return m.Success ? new Version(m.Groups[1].Value) : null;
+		}
+	}
+
+	private static void Get(Version v)
+	{
+		using (WebResponse answer = Ask(Site + "/download/v" + v + "/Sliver.new.exe").GetResponse())
+		using (Stream from = answer.GetResponseStream())
+		using (Stream to = File.Create(Part))
+		{
+			from.CopyTo(to);
+			if (answer.ContentLength >= 0 && to.Length != answer.ContentLength) throw new IOException("Only part of it arrived");
+		}
+		Version got = Short(AssemblyName.GetAssemblyName(Part).Version);
+		if (got.CompareTo(v) != 0) throw new InvalidDataException("It says it's " + got + " and not " + v);   // or it would be fetched over and over
+		Updater.Bring(Part);
+		Settings.Log("Got version " + v + " from GitHub");
 	}
 }
 
@@ -337,6 +454,8 @@ internal class Settings
 
 	public static int Gap = 0;
 
+	public static bool Auto = true;   // look for new versions by itself
+
 	public static string Theme = "dark";   // dark, light or windows
 
 	public static Settings Load(string layout, string from = null)
@@ -455,6 +574,7 @@ internal class Settings
 			else if (text5 == "swap key") SwapKey = text4;
 			else if (text5 == "free key") FreeKey_ = text4;
 			else if (text5 == "gap" && int.TryParse(text4, out result)) Gap = Math.Max(0, Math.Min(40, result));
+			else if (text5 == "update by itself") Auto = text4.ToLowerInvariant() != "no";
 			else if (text5 == "theme") Theme = text4 == "light" || text4 == "windows" ? text4 : "dark";
 			else if (text5 == "use taskbar space")
 			{
@@ -554,6 +674,7 @@ internal class Settings
 			stringBuilder.AppendLine("free key = " + FreeKey_);
 			stringBuilder.AppendLine("gap = " + Gap);
 			stringBuilder.AppendLine("theme = " + Theme);
+			stringBuilder.AppendLine("update by itself = " + (Auto ? "yes" : "no"));
 		}
 		return stringBuilder.ToString();
 	}
@@ -566,12 +687,13 @@ internal class Settings
 		string[] keys = { FullKey, SizeKey, SwapKey, FreeKey_ };
 		int gap = Gap;
 		string theme = Theme;
+		bool auto = Auto;
 		foreach (string n in Layouts().Concat(new[] { string.Empty }))
 		{
 			if (n == Layout || !File.Exists(FileOf(n))) continue;
 			Settings other = Load(n);
 			string before = other.ToText();
-			FullKey = keys[0]; SizeKey = keys[1]; SwapKey = keys[2]; FreeKey_ = keys[3]; Gap = gap; Theme = theme;
+			FullKey = keys[0]; SizeKey = keys[1]; SwapKey = keys[2]; FreeKey_ = keys[3]; Gap = gap; Theme = theme; Auto = auto;
 			foreach (AppDef a in other.Apps)
 			{
 				AppDef mine = Apps.FirstOrDefault(x => x.Matches.SequenceEqual(a.Matches));
@@ -1094,12 +1216,24 @@ internal partial class Manager : ApplicationContext
 		};
 		update.Tick += delegate { if (CanUpdate()) Update(); };
 		update.Start();
+		online.Tick += delegate
+		{
+			online.Interval = 3600000;
+			if (Settings.Auto && !gameUp && borrowed == null) Online.Look(delegate { });   // the timer above does the rest when nothing is going on
+		};
+		online.Start();
 		SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
 		SystemEvents.UserPreferenceChanged += OnLookChanged;
 		Settings.Log("Started " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2) + ". Monitors: " + string.Join("; ", (from s in Mon.All()
 			select s.DeviceName + " " + s.Bounds).ToArray()) + ". Stacks: " + string.Join("; ", cfg.Stacks.Select((Stack s) => ((s.Mon != null) ? s.Mon.DeviceName : "no monitor") + " " + string.Join(", ", (from a in s.Open()
 			select a.Name).ToArray())).ToArray()));
-		if (cfg.FirstRun)
+		if (Updater.First == "settings")
+		{
+			OpenSettings();
+			window.Updated();
+		}
+		else if (Updater.First == "tip") Tip("Updated to version " + Online.Mine.ToString(2) + ".");
+		else if (cfg.FirstRun)
 		{
 			OpenSettings();
 		}
@@ -1689,6 +1823,7 @@ internal partial class Manager : ApplicationContext
 			TogglePause();
 		});
 		items.Add(new ToolStripSeparator());
+		Item(items, "Check for updates", false, delegate { LookNow(); });
 		Item(items, "Quit", false, delegate
 		{
 			Quit();
@@ -1769,6 +1904,24 @@ internal partial class Manager : ApplicationContext
 
 	private readonly Timer update = new Timer { Interval = 3000 };
 
+	private readonly Timer online = new Timer { Interval = 20000 };   // the first look, then every hour
+
+	private void LookNow()
+	{
+		Online.Look(delegate(bool found)
+		{
+			if (found) UpdateNow("tip");
+			else Tip(Online.State + ".");
+		});
+	}
+
+	// Asked for, so it doesn't wait for a quiet moment
+	public void UpdateNow(string then)
+	{
+		Updater.Then = then;
+		Update();
+	}
+
 	// Not in the middle of something: a game, a drag, an open settings window, or windows that were let go
 	private bool CanUpdate()
 	{
@@ -1785,6 +1938,7 @@ internal partial class Manager : ApplicationContext
 
 	private void Quit()
 	{
+		online.Stop();
 		update.Stop();
 		poll.Stop();
 		mouseUp.Stop();
@@ -3942,6 +4096,7 @@ internal class SettingsWindow : Form
 			ShowOpen();
 		};
 		KeyBox.Listening += manager.HoldKeys;
+		Online.Changed += ShowUpdate;
 		LoadDraft();
 		Rectangle workingArea = mon.WorkingArea;
 		Fit(workingArea.Height - S(80));
@@ -3973,6 +4128,7 @@ internal class SettingsWindow : Form
 		{
 			refresh.Dispose();
 			KeyBox.Listening -= manager.HoldKeys;
+			Online.Changed -= ShowUpdate;
 			manager.HoldKeys(false);
 			if (Settings.Theme != xTheme) { Gfx.Use(Settings.Theme); manager.Restyle(); }
 		}
@@ -4107,11 +4263,43 @@ internal class SettingsWindow : Form
 
 	private string xTheme;
 
+	private bool xAuto;
+
+	private Label updateHint;
+
+	private PushButton updateButton;
+
+	private void ShowUpdate()
+	{
+		if (IsDisposed || updateHint == null || updateHint.IsDisposed) return;
+		updateHint.Text = Online.State;
+		updateButton.Enabled = !Online.Busy;
+		updateButton.Invalidate();
+	}
+
+	private void LookNow()
+	{
+		Online.Look(delegate(bool found)
+		{
+			if (!found || IsDisposed) return;   // closed in the meantime: it loads by itself
+			if (Dirty) Say("Save your changes and close this window to update.", Gfx.Warn);
+			else manager.UpdateNow("settings");
+		});
+	}
+
+	// The new version just started because of the button
+	public void Updated()
+	{
+		tab = 2;
+		Rebuild();
+		Say("Updated to version " + Online.Mine.ToString(2), Gfx.Good);
+	}
+
 	private const int Wide = 720;
 
-	private void ReadExtras() { xFull = Settings.FullKey; xSize = Settings.SizeKey; xSwap = Settings.SwapKey; xFree = Settings.FreeKey_; xGap = Settings.Gap; xTheme = Settings.Theme; }
+	private void ReadExtras() { xFull = Settings.FullKey; xSize = Settings.SizeKey; xSwap = Settings.SwapKey; xFree = Settings.FreeKey_; xGap = Settings.Gap; xTheme = Settings.Theme; xAuto = Settings.Auto; }
 
-	private bool ExtrasChanged { get { return xFull != Settings.FullKey || xSize != Settings.SizeKey || xSwap != Settings.SwapKey || xFree != Settings.FreeKey_ || xGap != Settings.Gap || xTheme != Settings.Theme; } }
+	private bool ExtrasChanged { get { return xFull != Settings.FullKey || xSize != Settings.SizeKey || xSwap != Settings.SwapKey || xFree != Settings.FreeKey_ || xGap != Settings.Gap || xTheme != Settings.Theme || xAuto != Settings.Auto; } }
 
 	private void BuildPage()
 	{
@@ -4429,10 +4617,21 @@ internal class SettingsWindow : Form
 		gap.Changed += delegate(int v) { xGap = v; Changed(); };
 		Toggle bar = new Toggle(draft.UseTaskbar, "Use the taskbar's space");
 		bar.Changed += delegate { draft.UseTaskbar = bar.On; Changed(); };
+		Toggle auto = new Toggle(xAuto, "Update by itself");
+		auto.Changed += delegate { xAuto = auto.On; Changed(); };
+		updateButton = new PushButton("Check for updates", false) { Size = new Size(S(150), S(32)) };
+		updateButton.Click += delegate { LookNow(); };
 		PushButton folder = new PushButton("Open folder", false) { Size = new Size(S(150), S(32)) };
 		folder.Click += delegate { try { Process.Start("explorer.exe", "\"" + Settings.Dir + "\""); } catch (Exception e) { Settings.Log(e.ToString()); } };
 		Picker theme = new Picker(new[] { "dark", "light", "windows" }, new[] { "Dark", "Light", "Match Windows" }, xTheme, "Theme") { Size = new Size(S(150), S(32)) };
 		theme.Changed += delegate(string v) { xTheme = v; Wear(v); Changed(); };
+		y = Title("Updates", left, y, wide);
+		Line_ version = new Line_("Version " + Online.Mine.ToString(2), Online.State, updateButton);
+		y = Rows(left, y, wide, new[]
+		{
+			version,
+			new Line_("Update by itself", "Looks for a new version every hour and switches to it when you're not in a game", auto)
+		});
 		y = Title("Look", left, y, wide);
 		y = Rows(left, y, wide, new[]
 		{
@@ -4445,8 +4644,10 @@ internal class SettingsWindow : Form
 		y = Rows(left, y, wide, new[]
 		{
 			new Line_("Start with Windows", null, start),
-			new Line_("Version " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2), "New versions load by themselves", folder)
+			new Line_("Sliver's folder", "Layout files, the log and older versions", folder)
 		});
+		updateHint = version.Below;
+		ShowUpdate();
 		return y;
 	}
 
@@ -4457,6 +4658,8 @@ internal class SettingsWindow : Form
 		public readonly string Name, Hint;
 
 		public readonly Control Control;
+
+		public Label Below;   // the hint, once it's on the page
 
 		public Line_(string name, string hint, Control control) { Name = name; Hint = hint; Control = control; }
 	}
@@ -4475,7 +4678,7 @@ internal class SettingsWindow : Form
 		{
 			int tall = S(l.Hint == null ? 44 : 56), room = wide - S(48) - (l.Control == null ? 0 : l.Control.Width);
 			Put(card, l.Name, S(16), h + S(l.Hint == null ? 11 : 8), room, 14, false, Gfx.Text);
-			if (l.Hint != null) Put(card, l.Hint, S(16), h + S(29), room, 12, false, Gfx.Dim);
+			if (l.Hint != null) l.Below = Put(card, l.Hint, S(16), h + S(29), room, 12, false, Gfx.Dim);
 			if (l.Control != null)
 			{
 				l.Control.Location = new Point(wide - S(16) - l.Control.Width, h + (tall - l.Control.Height) / 2);
@@ -4666,7 +4869,7 @@ internal class SettingsWindow : Form
 				Manager.StartsWithWindows = startUp;
 			}
 			manager.HoldKeys(false);
-			Settings.FullKey = xFull; Settings.SizeKey = xSize; Settings.SwapKey = xSwap; Settings.FreeKey_ = xFree; Settings.Gap = xGap; Settings.Theme = xTheme;
+			Settings.FullKey = xFull; Settings.SizeKey = xSize; Settings.SwapKey = xSwap; Settings.FreeKey_ = xFree; Settings.Gap = xGap; Settings.Theme = xTheme; Settings.Auto = xAuto;
 			manager.Apply(draft);
 			ReadExtras();
 		}
