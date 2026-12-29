@@ -24,3 +24,8 @@ jobs:
           $n = "$($v.Major).$($v.Minor)"
           $notes = (Select-String -Path CHANGELOG.md -Pattern "^- \*\*$([regex]::Escape($n))\*\* (.*)").Matches[0].Groups[1].Value
           gh release create "v$n" build/Sliver.new.exe --target "${{ github.sha }}" --title "Sliver $n" --notes "$notes"
+      - name: An old copy finds it
+        shell: pwsh
+        run: |
+          Start-Sleep 15
+          tests/windows/updates.ps1

@@ -29,3 +29,6 @@ jobs:
           if (-not (Select-String -Path run/Sliver.log -Pattern "Started \d")) { throw "It didn't start" }
           if (Select-String -Path run/Sliver.log -Pattern "Exception") { throw "It logged an error" }
           Stop-Process -Name Sliver -Force
+      - name: Update itself from GitHub
+        shell: pwsh
+        run: tests/windows/updates.ps1

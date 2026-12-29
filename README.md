@@ -10,7 +10,7 @@ Keeps your app windows in place on Windows. Each screen is split into spots, eac
 - Save layouts, and switch between them with a key or a Stream Deck.
 - Can switch layouts by itself while a game is open, and back when it closes.
 
-Windows 10 or 11. One small file, nothing to install, no account, nothing sent anywhere.
+Windows 10 or 11. One small file, nothing to install, no account. It only goes online to look for a new version here on GitHub, and you can turn that off.
 
 ## Get it
 
@@ -19,7 +19,7 @@ Download `Sliver.new.exe` from the newest [release](../../releases/latest).
 - **New computer:** put it in a folder of its own and double-click it.
 - **Already have Sliver:** put it in the same folder as `Sliver.exe` and double-click it. It takes the old one's place and keeps your settings. The old one goes to `_archive`.
 
-Sliver 3.3 and later also picks up a `Sliver.new.exe` in its folder without the double-click.
+From 3.5 on that's the last time: Sliver looks for new versions every hour and switches to them when you're not in a game. The switch and a **Check for updates** button are in the settings, under **General**.
 
 Click the icon by the clock for the settings.
 
