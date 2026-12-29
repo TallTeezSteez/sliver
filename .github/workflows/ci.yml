@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # GitHub's own Windows machine. If the free minutes are used up, change this to: [self-hosted, windows]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: cmd
+        run: build.cmd
+      - name: Start it
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory run | Out-Null
+          Copy-Item build/Sliver.new.exe run/
+          Start-Process run/Sliver.new.exe
+          Start-Sleep 12
+          Get-Content run/Sliver.log
+          if (-not (Test-Path run/Sliver.exe)) { throw "It didn't swap itself in" }
+          if (-not (Select-String -Path run/Sliver.log -Pattern "Started \d")) { throw "It didn't start" }
+          if (Select-String -Path run/Sliver.log -Pattern "Exception") { throw "It logged an error" }
+          Stop-Process -Name Sliver -Force

@@ -1,0 +1,26 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: cmd
+        run: build.cmd
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = [Reflection.AssemblyName]::GetAssemblyName((Resolve-Path build/Sliver.new.exe)).Version
+          $n = "$($v.Major).$($v.Minor)"
+          $notes = (Select-String -Path CHANGELOG.md -Pattern "^- \*\*$([regex]::Escape($n))\*\* (.*)").Matches[0].Groups[1].Value
+          gh release create "v$n" build/Sliver.new.exe --target "${{ github.sha }}" --title "Sliver $n" --notes "$notes"
