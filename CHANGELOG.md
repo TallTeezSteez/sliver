@@ -1,18 +1,74 @@
 # Changelog
 
-- **3.5** Looks for new versions on GitHub and switches to them: by itself every hour, or with **Check for updates** in the settings or the tray menu.
-- **3.4** A dropped app that slides back to its old place gets put in the new one right away.
-- **3.3** Updates itself: a new version put next to it as `Sliver.new.exe` is swapped in at the next start, or within a few seconds while running.
-- **3.2** An app dropped in a corner stays a quarter. An app alone on a screen can go to a half or a quarter. The line between apps comes up right away, even with a game open.
-- **3.1** Settings in three pages, dark and light theme, new logo, the line between apps hides until the mouse is on it.
-- **3.0** Drag the line between two apps, drag an app to a side, a corner or onto another app. Full screen, next size, swap and free, each with a shortcut.
-- **2.8** An app alone on a monitor is no longer mistaken for a full-screen video.
-- **2.7** App keys flash a colored outline.
-- **2.6** Alt+1, 2, 3 follow the tabs you can see.
-- **2.5** Wood panels behind an open game.
-- **2.4** Cue card. Windows come back the moment a game closes.
-- **2.3** An app can't jump back in front right after a layout switch.
-- **2.2** Launchers and crash windows don't count as games.
-- **2.1** Another layout can take over while a game is open.
-- **2.0** Zones and layouts. Windows that get moved go back.
-- **1.3** Workspaces and one slim strip of tabs.
+## 3.5
+
+- Check for updates from the tray or settings, or let Sliver check every hour.
+- Switch to the new version automatically when an update is available.
+
+## 3.4
+
+- Keep a dropped window in its new spot even if it tries to slide back.
+
+## 3.3
+
+- Pick up a replacement app file automatically while Sliver runs.
+- Use the replacement file the next time you start Sliver.
+
+## 3.2
+
+- Drop an app into a quarter even when it is alone on a screen.
+- Snap a single window to half the screen.
+- Find the divider right away with a game open.
+
+## 3.1
+
+- Choose a light or dark theme in the new three-page settings window.
+- Find Sliver by its new icon.
+- Move the pointer to the edge of a window to reveal the divider.
+
+## 3.0
+
+- Resize two apps by dragging the divider.
+- Drag apps to sides or corners, or drop one on another to make tabs.
+- Use shortcuts to go full screen, change size, swap windows or release them.
+
+## 2.8
+
+- Keep the tab strip visible when a single window fills a monitor.
+
+## 2.7
+
+- See which app a shortcut picked from its colored outline.
+
+## 2.6
+
+- Use Alt+1, Alt+2 and Alt+3 to switch between visible tabs.
+
+## 2.5
+
+- Show wood panels behind a game.
+
+## 2.4
+
+- Keep a cue card on screen.
+- Get your windows back as soon as you close a game.
+
+## 2.3
+
+- Switch layouts without a window jumping back in front.
+
+## 2.2
+
+- Keep your regular layout when a launcher or crash report opens.
+
+## 2.1
+
+- Switch to a different layout automatically while a game is open.
+
+## 2.0
+
+- Save window positions in zones and return misplaced windows to them.
+
+## 1.3
+
+- Switch between workspaces from one slim tab strip.
