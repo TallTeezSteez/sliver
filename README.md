@@ -1,18 +1,21 @@
-<img src="assets/Sliver%20logo.png" width="72" alt="">
-
 # Sliver
 
-Keeps your app windows in place on Windows. Each screen is split into spots, each spot holds a stack of apps, and a thin strip of tabs beside it switches between them.
+Sliver arranges Windows apps in saved layouts and puts a slim strip of tabs beside each stack.
 
-- Drag the line between two apps to change their sizes. It snaps to quarters, thirds and halves.
-- Drag an app to a side for a half, to a corner for a quarter, or onto another app to make them tabs.
-- One key for full screen and back, next size, swap places, or letting go of every window.
-- Save layouts, and switch between them with a key or a Stream Deck.
-- Can switch layouts by itself while a game is open, and back when it closes.
+- Switch between apps that share the same spot.
+- Drag a window to a side or corner to fit it there.
+- Drag the divider to resize two windows together.
+- Switch layouts with a shortcut or a Stream Deck.
+
+![Sliver with sample data](docs/showcase/1.jpg)
 
 Windows 10 or 11. One small file, nothing to install, no account. It only goes online to look for a new version here on GitHub, and you can turn that off.
 
 ## Get it
+
+<img src="assets/Sliver%20logo.png" width="72" alt="">
+
+<img src="assets/Sliver%20logo.png" width="72" alt="">
 
 Download `Sliver.new.exe` from the newest [release](../../releases/latest).
 
